@@ -16,7 +16,8 @@ import {
   Clock,
   Plus
 } from 'lucide-react';
-import { getWhatsAppLink } from '../lib/notifications';
+import { openWhatsAppDirectly } from '../lib/notifications';
+import { triggerAnchorDownloadSync } from '../utils/fileSaver';
 
 interface MaintenanceMediaGalleryProps {
   photos?: MaintenancePhoto[];
@@ -49,22 +50,16 @@ export const MaintenanceMediaGallery: React.FC<MaintenanceMediaGalleryProps> = (
 
   const handleShareWhatsApp = (photo: MaintenancePhoto) => {
     if (!customerPhone) {
-      alert('رقم هاتف العميل غير متوفر للمشاركة.');
       return;
     }
 
     const message = `مرحباً ${customerName}،\n\nنشاركك توثيقاً مصوراً لمرحلة صيانة جهازك (${deviceModel}) - طلب رقم [${orderId}]:\n\n📸 المرحلة: ${photo.stageLabel}\n📝 الملاحظة: ${photo.note || 'تم فحص وتوثيق الجهاز بواسطة الفني المختص'}\n⏰ التاريخ: ${new Date(photo.timestamp).toLocaleString('ar-SA')}\n\nشكراً لثقتكم بنا.`;
-    const url = getWhatsAppLink(customerPhone, message);
-    window.open(url, '_blank');
+    openWhatsAppDirectly(customerPhone, message);
   };
 
   const handleDownload = (photo: MaintenancePhoto) => {
-    const a = document.createElement('a');
-    a.href = photo.url;
-    a.download = `maintenance-${orderId || 'device'}-${photo.stage}-${new Date(photo.timestamp).toISOString().slice(0, 10)}.jpg`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    const fileName = `maintenance-${orderId || 'device'}-${photo.stage}-${new Date(photo.timestamp).toISOString().slice(0, 10)}.jpg`;
+    triggerAnchorDownloadSync(photo.url, fileName);
   };
 
   return (

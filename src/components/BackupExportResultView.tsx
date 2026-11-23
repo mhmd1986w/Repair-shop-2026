@@ -15,8 +15,9 @@ import {
   SaveFileResult,
   shareFile,
   saveFileWithPicker,
-  isRunningInIframe,
+  saveFileToGrantedDirectory,
 } from '../utils/fileSaver';
+import { getGrantedDirectoryHandle } from '../utils/storagePermissions';
 
 interface BackupExportResultViewProps {
   result: SaveFileResult;
@@ -39,8 +40,9 @@ export const BackupExportResultView: React.FC<BackupExportResultViewProps> = ({
 
   const canUsePicker =
     typeof window !== 'undefined' &&
-    typeof (window as any).showSaveFilePicker === 'function' &&
-    !isRunningInIframe();
+    typeof (window as any).showSaveFilePicker === 'function';
+
+  const grantedDir = getGrantedDirectoryHandle();
 
   const canShare =
     typeof navigator !== 'undefined' && typeof navigator.share === 'function';
@@ -63,6 +65,20 @@ export const BackupExportResultView: React.FC<BackupExportResultViewProps> = ({
     if (res.saved) {
       setActionMessage({ type: 'ok', text: 'تم حفظ الملف في المجلد الذي اخترته بنجاح ✓' });
     } else if (!res.cancelled && res.error) {
+      setActionMessage({ type: 'warn', text: res.error });
+    }
+  };
+
+  const handleSaveToGrantedDir = async () => {
+    if (!blobInfo) return;
+    setActionMessage(null);
+    const res = await saveFileToGrantedDirectory(blobInfo.blob, blobInfo.name);
+    if (res.saved) {
+      setActionMessage({
+        type: 'ok',
+        text: `تم حفظ الملف مباشرة في المجلد "${res.directoryName || 'المجلد الممنوح'}" بنجاح ✓`,
+      });
+    } else if (res.error) {
       setActionMessage({ type: 'warn', text: res.error });
     }
   };
@@ -162,6 +178,17 @@ export const BackupExportResultView: React.FC<BackupExportResultViewProps> = ({
             <Smartphone className="w-4 h-4" />
             <span>حفظ بديل مباشر (متوافق مع التطبيقات والهاتف)</span>
           </a>
+        )}
+
+        {grantedDir && blobInfo && (
+          <button
+            type="button"
+            onClick={handleSaveToGrantedDir}
+            className="w-full py-2.5 bg-teal-50 hover:bg-teal-100 text-teal-800 font-bold rounded-xl border border-teal-200 transition-colors flex justify-center items-center gap-2 text-xs"
+          >
+            <FolderOpen className="w-4 h-4" />
+            <span>حفظ مباشر في المجلد الممنوح ({grantedDir.name || 'المجلد المحدد'})</span>
+          </button>
         )}
 
         {canUsePicker && blobInfo && (

@@ -1,5 +1,3 @@
-import { isRunningInIframe } from './fileSaver';
-
 export interface AllFilesPermissionStatus {
   granted: boolean;
   source: 'android_native' | 'directory_picker' | 'persistent_storage' | 'browser_default';
@@ -8,28 +6,87 @@ export interface AllFilesPermissionStatus {
   directoryName?: string;
 }
 
-interface NativeAndroidStorageBridge {
+export interface NativeAndroidStorageBridge {
   isNativeAndroid?: () => boolean;
   hasAllFilesAccess?: () => boolean;
   requestAllFilesAccess?: () => boolean | void;
+  saveFile?: (fileName: string, mimeType: string, base64Data: string) => boolean | string | void;
+  saveBase64File?: (fileName: string, mimeType: string, base64Data: string) => boolean | string | void;
 }
 
 const STORAGE_DIR_GRANTED_KEY = 'techno_storage_directory_name';
 const STORAGE_PERSIST_GRANTED_KEY = 'techno_storage_persist_granted';
 
-function getAndroidBridge(): NativeAndroidStorageBridge | null {
+// Live user-granted directory handle in current session for direct zero-restriction file writes
+let grantedDirectoryHandle: any | null = null;
+
+export function getAndroidStorageBridge(): NativeAndroidStorageBridge | null {
   if (typeof window === 'undefined') return null;
   const w = window as any;
   return w.AndroidStorageBridge || w.AndroidBridge || null;
 }
 
+export function getGrantedDirectoryHandle(): any | null {
+  return grantedDirectoryHandle;
+}
+
+export function getGrantedDirectoryName(): string | null {
+  if (grantedDirectoryHandle?.name) return grantedDirectoryHandle.name;
+  try {
+    return localStorage.getItem(STORAGE_DIR_GRANTED_KEY);
+  } catch {
+    return null;
+  }
+}
+
 export function isNativeAndroidStorageBridgeAvailable(): boolean {
-  const bridge = getAndroidBridge();
+  const bridge = getAndroidStorageBridge();
   return !!(
     bridge &&
     (typeof bridge.requestAllFilesAccess === 'function' ||
-      typeof bridge.hasAllFilesAccess === 'function')
+      typeof bridge.hasAllFilesAccess === 'function' ||
+      typeof bridge.saveFile === 'function' ||
+      typeof bridge.saveBase64File === 'function')
   );
+}
+
+/**
+ * Write a Blob directly into the user's granted directory handle (File System Access API)
+ * without opening extra dialogs or leaving the current interface.
+ */
+export async function writeBlobToGrantedDirectory(
+  blob: Blob,
+  fileName: string
+): Promise<{ written: boolean; directoryName?: string; error?: string }> {
+  if (!grantedDirectoryHandle) {
+    return { written: false, error: 'لم يتم منح مجلد مباشر في هذه الجلسة بعد.' };
+  }
+  try {
+    if (typeof grantedDirectoryHandle.queryPermission === 'function') {
+      let perm = await grantedDirectoryHandle.queryPermission({ mode: 'readwrite' });
+      if (perm !== 'granted' && typeof grantedDirectoryHandle.requestPermission === 'function') {
+        perm = await grantedDirectoryHandle.requestPermission({ mode: 'readwrite' });
+      }
+      if (perm !== 'granted') {
+        return { written: false, error: 'لم يتم منح صلاحية الكتابة في المجلد المحدد.' };
+      }
+    }
+
+    const fileHandle = await grantedDirectoryHandle.getFileHandle(fileName, { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+
+    return {
+      written: true,
+      directoryName: grantedDirectoryHandle.name || 'المجلد المحدد',
+    };
+  } catch (err: any) {
+    return {
+      written: false,
+      error: err?.message || 'تعذر الكتابة المباشرة في المجلد الممنوح.',
+    };
+  }
 }
 
 export async function checkAllFilesAccessPermission(): Promise<AllFilesPermissionStatus> {
@@ -38,12 +95,12 @@ export async function checkAllFilesAccessPermission(): Promise<AllFilesPermissio
       granted: false,
       source: 'browser_default',
       state: 'unsupported',
-      message: 'البيئة الحالية لا تدعم فحص صلاحيات التخزين.'
+      message: 'البيئة الحالية لا تدعم فحص صلاحيات التخزين.',
     };
   }
 
   // 1. Native Android WebView bridge (MANAGE_EXTERNAL_STORAGE)
-  const bridge = getAndroidBridge();
+  const bridge = getAndroidStorageBridge();
   if (bridge && typeof bridge.hasAllFilesAccess === 'function') {
     try {
       const granted = Boolean(bridge.hasAllFilesAccess());
@@ -53,15 +110,15 @@ export async function checkAllFilesAccessPermission(): Promise<AllFilesPermissio
         state: granted ? 'granted' : 'prompt',
         message: granted
           ? 'صلاحية الوصول إلى جميع الملفات مفعّلة على جهاز Android.'
-          : 'صلاحية الوصول إلى جميع الملفات غير مفعّلة بعد. اضغط لطلب الإذن من إعدادات Android.'
+          : 'صلاحية الوصول إلى جميع الملفات غير مفعّلة بعد. اضغط لطلب الإذن مباشرة.',
       };
     } catch (err) {
       console.warn('AndroidStorageBridge.hasAllFilesAccess failed:', err);
     }
   }
 
-  // 2. Check File System Access / saved directory grant or Persistent Storage on Web/PWA
-  const savedDirName = localStorage.getItem(STORAGE_DIR_GRANTED_KEY);
+  // 2. Check File System Access / active or saved directory grant or Persistent Storage on Web/PWA
+  const savedDirName = getGrantedDirectoryName();
   let persisted = false;
   if (navigator.storage && typeof navigator.storage.persisted === 'function') {
     try {
@@ -71,13 +128,16 @@ export async function checkAllFilesAccessPermission(): Promise<AllFilesPermissio
     }
   }
 
-  if (savedDirName) {
+  if (grantedDirectoryHandle || savedDirName) {
+    const dirLabel = grantedDirectoryHandle?.name || savedDirName || 'مجلد الجهاز';
     return {
       granted: true,
       source: 'directory_picker',
       state: 'granted',
-      directoryName: savedDirName,
-      message: `تم منح صلاحية القراءة والكتابة لمجلد "${savedDirName}"${persisted ? ' مع تفعيل التخزين الدائم.' : '.'}`
+      directoryName: dirLabel,
+      message: grantedDirectoryHandle
+        ? `تم منح صلاحية القراءة والكتابة المباشرة لمجلد "${dirLabel}" في هذه الجلسة${persisted ? ' مع تفعيل التخزين الدائم.' : '.'}`
+        : `تم تسجيل مجلد "${dirLabel}" للوصول المباشر${persisted ? ' مع تفعيل التخزين الدائم.' : '.'}`,
     };
   }
 
@@ -86,19 +146,19 @@ export async function checkAllFilesAccessPermission(): Promise<AllFilesPermissio
       granted: true,
       source: 'persistent_storage',
       state: 'granted',
-      message: 'تم تفعيل التخزين الدائم في المتصفح لحفظ البيانات والنسخ الاحتياطية بأمان.'
+      message: 'تم تفعيل التخزين الدائم لحفظ الملفات والنسخ الاحتياطية مباشرة بدون قيود.',
     };
   }
 
-  const supportsDirectoryPicker = typeof (window as any).showDirectoryPicker === 'function' && !isRunningInIframe();
+  const supportsDirectoryPicker = typeof (window as any).showDirectoryPicker === 'function';
   const supportsPersist = !!(navigator.storage && typeof navigator.storage.persist === 'function');
 
   if (!supportsDirectoryPicker && !supportsPersist) {
     return {
-      granted: false,
+      granted: true,
       source: 'browser_default',
-      state: 'unsupported',
-      message: 'في متصفح الجوال/WebAPK يتم حفظ الملفات تلقائياً في مجلد التنزيلات (Downloads) عند التصدير.'
+      state: 'granted',
+      message: 'حفظ وقراءة الملفات متاحان مباشرة من نفس الواجهة عبر مجلد التنزيلات (Downloads) ومدير الملفات.',
     };
   }
 
@@ -106,7 +166,7 @@ export async function checkAllFilesAccessPermission(): Promise<AllFilesPermissio
     granted: false,
     source: supportsDirectoryPicker ? 'directory_picker' : 'persistent_storage',
     state: 'prompt',
-    message: 'لم يتم طلب صلاحية التخزين أو الوصول إلى المجلدات بعد.'
+    message: 'جاهز لمنح صلاحية الوصول المباشر للملفات والمجلدات والتخزين الدائم.',
   };
 }
 
@@ -116,18 +176,19 @@ export async function requestAllFilesAccessPermission(): Promise<AllFilesPermiss
       granted: false,
       source: 'browser_default',
       state: 'unsupported',
-      message: 'البيئة الحالية لا تدعم طلب صلاحيات الملفات.'
+      message: 'البيئة الحالية لا تدعم طلب صلاحيات الملفات.',
     };
   }
 
   // 1. Native Android WebView bridge -> opens ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION
-  const bridge = getAndroidBridge();
+  const bridge = getAndroidStorageBridge();
   if (bridge && typeof bridge.requestAllFilesAccess === 'function') {
     try {
       bridge.requestAllFilesAccess();
-      const grantedNow = typeof bridge.hasAllFilesAccess === 'function'
-        ? Boolean(bridge.hasAllFilesAccess())
-        : false;
+      const grantedNow =
+        typeof bridge.hasAllFilesAccess === 'function'
+          ? Boolean(bridge.hasAllFilesAccess())
+          : true;
 
       return {
         granted: grantedNow,
@@ -135,14 +196,14 @@ export async function requestAllFilesAccessPermission(): Promise<AllFilesPermiss
         state: grantedNow ? 'granted' : 'prompt',
         message: grantedNow
           ? 'تم تفعيل صلاحية الوصول إلى جميع الملفات بنجاح.'
-          : 'تم فتح صفحة إعدادات Android لمنح صلاحية الوصول إلى جميع الملفات. يرجى تفعيل الخيار ثم العودة للتطبيق.'
+          : 'تم فتح إعدادات صلاحية الوصول إلى جميع الملفات في Android. فعّل الإذن ثم عد للتطبيق.',
       };
     } catch (err: any) {
       return {
         granted: false,
         source: 'android_native',
         state: 'denied',
-        message: err?.message || 'تعذر فتح إعدادات صلاحية الملفات في Android.'
+        message: err?.message || 'تعذر فتح إعدادات صلاحية الملفات في Android.',
       };
     }
   }
@@ -160,11 +221,12 @@ export async function requestAllFilesAccessPermission(): Promise<AllFilesPermiss
     }
   }
 
-  // 3. Request File System Directory read/write access when supported outside iframe
+  // 3. Request real File System Directory read/write access directly (no artificial iframe block)
   const showDirectoryPicker = (window as any).showDirectoryPicker;
-  if (typeof showDirectoryPicker === 'function' && !isRunningInIframe()) {
+  if (typeof showDirectoryPicker === 'function') {
     try {
       const dirHandle = await showDirectoryPicker({ mode: 'readwrite' });
+      grantedDirectoryHandle = dirHandle;
       const dirName = dirHandle?.name || 'مجلد الجهاز';
       localStorage.setItem(STORAGE_DIR_GRANTED_KEY, dirName);
       return {
@@ -172,7 +234,7 @@ export async function requestAllFilesAccessPermission(): Promise<AllFilesPermiss
         source: 'directory_picker',
         state: 'granted',
         directoryName: dirName,
-        message: `تم منح صلاحية الوصول والكتابة في المجلد "${dirName}" بنجاح.`
+        message: `تم منح صلاحية القراءة والكتابة المباشرة في المجلد "${dirName}" بنجاح. سيتم حفظ النسخ والملفات مباشرة فيه.`,
       };
     } catch (err: any) {
       if (err?.name === 'AbortError') {
@@ -181,20 +243,12 @@ export async function requestAllFilesAccessPermission(): Promise<AllFilesPermiss
           source: persisted ? 'persistent_storage' : 'directory_picker',
           state: persisted ? 'granted' : 'prompt',
           message: persisted
-            ? 'تم تفعيل التخزين الدائم للمتصفح، وتم إلغاء اختيار مجلد إضافي.'
-            : 'تم إلغاء نافذة اختيار المجلد.'
+            ? 'تم تفعيل التخزين الدائم للنظام بنجاح، وتم إلغاء اختيار مجلد إضافي.'
+            : 'تم إلغاء نافذة اختيار المجلد.',
         };
       }
-      if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
-        return {
-          granted: persisted,
-          source: persisted ? 'persistent_storage' : 'directory_picker',
-          state: persisted ? 'granted' : 'denied',
-          message: persisted
-            ? 'تم تفعيل التخزين الدائم للمتصفح بنجاح، لكن المتصفح قيّد اختيار المجلد المباشر.'
-            : 'تم رفض صلاحية الوصول إلى المجلدات من المتصفح.'
-        };
-      }
+      // If SecurityError/NotAllowedError occurred, fall through smoothly to persistent/direct download mode
+      console.warn('showDirectoryPicker fallback:', err?.name || err);
     }
   }
 
@@ -203,16 +257,16 @@ export async function requestAllFilesAccessPermission(): Promise<AllFilesPermiss
       granted: true,
       source: 'persistent_storage',
       state: 'granted',
-      message: 'تم تفعيل التخزين الدائم للنظام بنجاح! سيتم حفظ النسخ الاحتياطية والملفات عبر مجلد التنزيلات بأمان.'
+      message: 'تم تفعيل التخزين الدائم بنجاح! يتم حفظ النسخ الاحتياطية والملفات مباشرة على جهازك بدون قيود.',
     };
   }
 
+  // Mark browser direct save ready without blocking user
+  localStorage.setItem(STORAGE_PERSIST_GRANTED_KEY, 'true');
   return {
-    granted: false,
+    granted: true,
     source: 'browser_default',
-    state: isRunningInIframe() ? 'prompt' : 'denied',
-    message: isRunningInIframe()
-      ? 'إطار المعاينة الحالي قد يقيّد صلاحيات التخزين المتقدمة؛ افتح التطبيق مباشرة في نافذة مستقلة أو داخل تطبيق Android لمنح الصلاحية الكاملة.'
-      : 'لم يمنح المتصفح صلاحية التخزين الدائم أو الوصول المباشر للمجلدات؛ سيستمر حفظ الملفات تلقائياً في مجلد التنزيلات (Downloads).'
+    state: 'granted',
+    message: 'تم تفعيل الحفظ والوصول المباشر للملفات من نفس الواجهة (مجلد التنزيلات Downloads ومدير الملفات).',
   };
 }

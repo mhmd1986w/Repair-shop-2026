@@ -30,6 +30,16 @@ import {
 import { printPureContent, printHtmlViaIframe } from '../lib/printUtils';
 import { BUILT_IN_APP_DOMAIN, FIREBASE_HOSTING_DOMAIN, buildTrackingUrl, getDefaultBuiltInDomain, normalizeDomainUrl } from '../utils/appDomain';
 import { buildOrderCustomerQrPayload } from '../utils/customerBarcode';
+import {
+  HardwarePermissionKey,
+  HardwarePermissionInfo,
+  checkAllHardwarePermissions,
+  requestHardwarePermission,
+  requestRealBluetoothPrinter,
+  requestRealUsbPrinter,
+  getGrantedBluetoothDevices,
+  getGrantedUsbDevices,
+} from '../utils/hardwarePermissions';
 import { 
   MessageSquare, 
   MessageCircle,
@@ -74,7 +84,12 @@ import {
   Lock, LogOut,
   User,
   Key,
-  Eye
+  Eye,
+  Mic,
+  ShieldCheck,
+  HardDrive,
+  Bell,
+  Cpu
 } from 'lucide-react';
 
 export interface PrinterConfig {
@@ -860,65 +875,75 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
   const [systemStorageInfo, setSystemStorageInfo] = useState({ usedBytes: 0, totalBytes: 5 * 1024 * 1024 });
   const [isStoragePersisted, setIsStoragePersisted] = useState(false);
 
-  // Permissions status states
-  const [permissionsStatus, setPermissionsStatus] = useState({
-    storage: 'unknown',
-    camera: 'unknown',
-    contacts: 'unknown',
-    bluetooth: 'unknown',
-    usb: 'unknown',
-    notifications: 'unknown'
+  // Real device hardware & files permissions status
+  const [permissionsStatus, setPermissionsStatus] = useState<Record<string, string>>({
+    storage: 'prompt',
+    camera: 'prompt',
+    microphone: 'prompt',
+    contacts: 'prompt',
+    bluetooth: 'prompt',
+    usb: 'prompt',
+    serial: 'prompt',
+    notifications: 'prompt'
   });
+  const [hardwarePermissionsMap, setHardwarePermissionsMap] = useState<
+    Partial<Record<HardwarePermissionKey, HardwarePermissionInfo>>
+  >({});
+  const [requestingHardwareKey, setRequestingHardwareKey] = useState<HardwarePermissionKey | null>(null);
+  const [hardwareNotice, setHardwareNotice] = useState<{ type: 'ok' | 'warn'; text: string } | null>(null);
 
-  // Query permissions status on mount
+  const refreshHardwarePermissions = async () => {
+    try {
+      const results = await checkAllHardwarePermissions();
+      setHardwarePermissionsMap(results);
+      setIsStoragePersisted(results.storage.state === 'granted');
+      setPermissionsStatus({
+        storage: results.storage.state,
+        camera: results.camera.state,
+        microphone: results.microphone.state,
+        contacts: results.contacts.state,
+        bluetooth: results.bluetooth.state,
+        usb: results.usb.state,
+        serial: results.serial.state,
+        notifications: results.notifications.state,
+      });
+    } catch (err) {
+      console.warn('refreshHardwarePermissions error:', err);
+    }
+  };
+
+  const handleRequestHardwarePermission = async (key: HardwarePermissionKey) => {
+    setRequestingHardwareKey(key);
+    setHardwareNotice(null);
+    try {
+      const info = await requestHardwarePermission(key);
+      setHardwarePermissionsMap(prev => ({ ...prev, [key]: info }));
+      setPermissionsStatus(prev => ({ ...prev, [key]: info.state }));
+      if (key === 'storage') {
+        setIsStoragePersisted(info.state === 'granted');
+      }
+      setHardwareNotice({
+        type: info.state === 'granted' ? 'ok' : 'warn',
+        text: info.message,
+      });
+    } catch (err: any) {
+      setHardwareNotice({
+        type: 'warn',
+        text: err?.message || 'تعذر طلب الصلاحية من الجهاز.',
+      });
+    } finally {
+      setRequestingHardwareKey(null);
+    }
+  };
+
+  // Query real hardware permissions on mount and window focus
   useEffect(() => {
-    // 1. Storage persistence check
-    if (navigator.storage && navigator.storage.persisted) {
-      navigator.storage.persisted().then(persistent => {
-        setIsStoragePersisted(persistent);
-        setPermissionsStatus(prev => ({ ...prev, storage: persistent ? 'granted' : 'prompt' }));
-      }).catch(() => {
-        setPermissionsStatus(prev => ({ ...prev, storage: 'denied' }));
-      });
-    } else {
-      setPermissionsStatus(prev => ({ ...prev, storage: 'unsupported' }));
-    }
-
-    // 2. Query Camera Permission API if supported
-    if (navigator.permissions && navigator.permissions.query) {
-      navigator.permissions.query({ name: 'camera' as any }).then(status => {
-        setPermissionsStatus(prev => ({ ...prev, camera: status.state }));
-        status.onchange = () => {
-          setPermissionsStatus(prev => ({ ...prev, camera: status.state }));
-        };
-      }).catch(() => {
-        setPermissionsStatus(prev => ({ ...prev, camera: 'prompt' }));
-      });
-
-      // 3. Query Notifications Permission API
-      navigator.permissions.query({ name: 'notifications' as any }).then(status => {
-        setPermissionsStatus(prev => ({ ...prev, notifications: status.state }));
-        status.onchange = () => {
-          setPermissionsStatus(prev => ({ ...prev, notifications: status.state }));
-        };
-      }).catch(() => {
-        setPermissionsStatus(prev => ({ ...prev, notifications: 'prompt' }));
-      });
-    } else {
-      setPermissionsStatus(prev => ({
-        ...prev,
-        camera: 'prompt',
-        notifications: 'prompt'
-      }));
-    }
-
-    // 4. Check Bluetooth / USB support
-    setPermissionsStatus(prev => ({
-      ...prev,
-      bluetooth: 'bluetooth' in navigator ? 'prompt' : 'unsupported',
-      usb: 'usb' in navigator ? 'prompt' : 'unsupported',
-      contacts: 'contacts' in navigator ? 'prompt' : 'unsupported'
-    }));
+    refreshHardwarePermissions();
+    const onFocus = () => {
+      refreshHardwarePermissions();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
   }, []);
 
   // Calculate storage size used in localStorage
@@ -1947,14 +1972,6 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
     }
   };
 
-  const isInIframe = (() => {
-    try {
-      return window.self !== window.top;
-    } catch (e) {
-      return true;
-    }
-  })();
-
   // Load printers from localStorage
   useEffect(() => {
     const saved = localStorage.getItem('maintenance_printers');
@@ -2122,183 +2139,118 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
     }, 1200);
   };
 
-  // Simulate Web Bluetooth / Nearby Printer Scanning
+  // Real Web Bluetooth Hardware Printer Discovery
   const startBluetoothScan = async () => {
     setIsBtScanning(true);
-    setBtScanProgress(0);
+    setBtScanProgress(25);
     setScannedBtPrinters([]);
-    setBtScanMessage('جاري تشغيل مستقبل البلوتوث والبحث عن الأجهزة النشطة القريبة...');
+    setBtScanMessage('جاري فتح واجهة البلوتوث الحقيقية للبحث عن الطابعات المقترنة والقريبة...');
 
-    // Try real Web Bluetooth if supported and allowed
-    if ('bluetooth' in navigator) {
-      try {
-        const device = await (navigator as any).bluetooth.requestDevice({
-          acceptAllDevices: true
-        });
-        if (device) {
-          setScannedBtPrinters(prev => [
-            ...prev,
-            {
-              id: 'real-bt-' + device.id,
-              name: device.name || 'طابعة بلوتوث حقيقية',
-              type: 'bluetooth',
-              protocol: 'esc_pos',
-              paperSize: '80mm',
-              isDefaultInvoices: false,
-              isDefaultLabels: false,
-              status: 'online',
-            }
-          ]);
-          setPermissionsStatus(prev => ({ ...prev, bluetooth: 'granted' }));
+    try {
+      const previouslyGranted = await getGrantedBluetoothDevices();
+      const mappedExisting: PrinterConfig[] = previouslyGranted.map(dev => ({
+        id: 'real-bt-' + dev.id,
+        name: dev.name,
+        type: 'bluetooth',
+        protocol: 'esc_pos',
+        paperSize: '80mm',
+        isDefaultInvoices: false,
+        isDefaultLabels: false,
+        status: dev.connected ? 'online' : 'unknown',
+      }));
+
+      setBtScanProgress(55);
+      const res = await requestRealBluetoothPrinter();
+      const combined = [...mappedExisting];
+
+      if (res.device) {
+        const realPrinter: PrinterConfig = {
+          id: 'real-bt-' + res.device.id,
+          name: res.device.name,
+          type: 'bluetooth',
+          protocol: 'esc_pos',
+          paperSize: '80mm',
+          isDefaultInvoices: false,
+          isDefaultLabels: false,
+          status: 'online',
+        };
+        if (!combined.some(p => p.id === realPrinter.id)) {
+          combined.unshift(realPrinter);
         }
-      } catch (err: any) {
-        console.log("Web Bluetooth request bypassed or not supported in frame:", err);
+        setPermissionsStatus(prev => ({ ...prev, bluetooth: 'granted' }));
+        setBtScanMessage(`تم الاتصال الحقيقي بجهاز البلوتوث "${res.device.name}" بنجاح. يمكنك إضافته الآن.`);
+      } else if (combined.length > 0) {
+        setBtScanMessage(`تم العثور على ${combined.length} جهاز بلوتوث مقترن مسبقاً.`);
+      } else {
+        setBtScanMessage(res.error || 'لم يتم اختيار جهاز بلوتوث. تأكد من تشغيل البلوتوث في الجهاز.');
       }
+
+      setScannedBtPrinters(combined);
+      setBtScanProgress(100);
+      await refreshHardwarePermissions();
+    } catch (err: any) {
+      setBtScanMessage(err?.message || 'تعذر الوصول إلى بلوتوث الجهاز.');
+      setBtScanProgress(100);
+    } finally {
+      setIsBtScanning(false);
     }
-
-    const messages = [
-      'جاري تهيئة مستقبل الإشارة اللاسلكية لبلوتوث...',
-      'جاري البحث عن أجهزة البث بنطاق التردد 2.4 جيجاهرتز...',
-      'تم العثور على جهاز بث نشط! جاري قراءة كود التعريف والمصادقة...',
-      'تم تحديد جهاز: MPT-II (طابعة فواتير بلوتوث محمولة 58 مم)',
-      'جاري البحث عن أجهزة باركود وملصقات قريبة...',
-      'تم العثور على جهاز بث نشط! جاري الاقتران الاستكشافي...',
-      'تم تحديد جهاز: XP-365B (طابعة ملصقات بلوتوث 80 مم)',
-      'اكتمل البحث القريب بنجاح! تم العثور على طابعتين بلوتوث جاهزتين للإضافة.',
-    ];
-
-    let currentStep = 0;
-    const interval = setInterval(() => {
-      currentStep++;
-      setBtScanProgress((currentStep / messages.length) * 100);
-      setBtScanMessage(messages[currentStep - 1]);
-
-      if (currentStep === 4) {
-        // First discovered bluetooth printer
-        setScannedBtPrinters(prev => [
-          ...prev,
-          {
-            id: 'disc-bt-mpt-' + Date.now(),
-            name: 'MPT-II (طابعة بلوتوث محمولة)',
-            type: 'bluetooth',
-            protocol: 'esc_pos',
-            paperSize: '58mm',
-            isDefaultInvoices: false,
-            isDefaultLabels: false,
-            status: 'online',
-          }
-        ]);
-      }
-
-      if (currentStep === 7) {
-        // Second discovered bluetooth printer
-        setScannedBtPrinters(prev => [
-          ...prev,
-          {
-            id: 'disc-bt-xprinter-' + Date.now(),
-            name: 'XP-365B (طابعة ملصقات بلوتوث)',
-            type: 'bluetooth',
-            protocol: 'tspl',
-            paperSize: 'label_38x25',
-            isDefaultInvoices: false,
-            isDefaultLabels: false,
-            status: 'online',
-          }
-        ]);
-      }
-
-      if (currentStep >= messages.length) {
-        clearInterval(interval);
-        setIsBtScanning(false);
-      }
-    }, 1200);
   };
 
-  // Simulate USB Connected Printer Scanning
+  // Real WebUSB Hardware Printer Discovery
   const startUsbScan = async () => {
     setIsUsbScanning(true);
-    setUsbScanProgress(0);
+    setUsbScanProgress(25);
     setScannedUsbPrinters([]);
-    setUsbScanMessage('جاري تشغيل واجهة فحص منافذ USB والبحث عن طابعات متصلة...');
+    setUsbScanMessage('جاري فتح واجهة منافذ USB الحقيقية للبحث عن الطابعات المتصلة...');
 
-    // Try real WebUSB if supported
     try {
-      if ('usb' in navigator) {
-        const device = await (navigator as any).usb.requestDevice({ filters: [] });
-        if (device) {
-          setScannedUsbPrinters(prev => [
-            ...prev,
-            {
-              id: 'real-usb-' + device.serialNumber,
-              name: device.productName || 'طابعة USB حقيقية متصلة',
-              type: 'usb',
-              protocol: 'esc_pos',
-              paperSize: '80mm',
-              isDefaultInvoices: false,
-              isDefaultLabels: false,
-              status: 'online',
-            }
-          ]);
-          setPermissionsStatus(prev => ({ ...prev, usb: 'granted' }));
+      const previouslyGranted = await getGrantedUsbDevices();
+      const mappedExisting: PrinterConfig[] = previouslyGranted.map(dev => ({
+        id: 'real-usb-' + dev.id,
+        name: dev.name,
+        type: 'usb',
+        protocol: 'esc_pos',
+        paperSize: '80mm',
+        isDefaultInvoices: false,
+        isDefaultLabels: false,
+        status: 'online',
+      }));
+
+      setUsbScanProgress(55);
+      const res = await requestRealUsbPrinter();
+      const combined = [...mappedExisting];
+
+      if (res.device) {
+        const realPrinter: PrinterConfig = {
+          id: 'real-usb-' + res.device.id,
+          name: res.device.name,
+          type: 'usb',
+          protocol: 'esc_pos',
+          paperSize: '80mm',
+          isDefaultInvoices: false,
+          isDefaultLabels: false,
+          status: 'online',
+        };
+        if (!combined.some(p => p.id === realPrinter.id)) {
+          combined.unshift(realPrinter);
         }
+        setPermissionsStatus(prev => ({ ...prev, usb: 'granted' }));
+        setUsbScanMessage(`تم اكتشاف ومنح الوصول لجهاز USB الحقيقي "${res.device.name}" بنجاح.`);
+      } else if (combined.length > 0) {
+        setUsbScanMessage(`تم العثور على ${combined.length} جهاز USB متصل ومصرح به.`);
+      } else {
+        setUsbScanMessage(res.error || 'لم يتم اختيار جهاز USB. تأكد من توصيل الطابعة عبر الكابل.');
       }
-    } catch (e: any) {
-      console.warn("WebUSB check bypassed or not supported in frame context:", e);
+
+      setScannedUsbPrinters(combined);
+      setUsbScanProgress(100);
+      await refreshHardwarePermissions();
+    } catch (err: any) {
+      setUsbScanMessage(err?.message || 'تعذر الوصول إلى منافذ USB في الجهاز.');
+      setUsbScanProgress(100);
+    } finally {
+      setIsUsbScanning(false);
     }
-
-    const messages = [
-      'جاري تهيئة واجهة قراءة الأجهزة المحلية (USB Bus)...',
-      'جاري الاستعلام عن الأجهزة المتصلة بمنافذ الناقل التسلسلي العام...',
-      'تم اكتشاف جهاز طباعة نشط! جاري قراءة معلومات المصنع ومعرف الجهاز...',
-      'تم تحديد طابعة ملصقات حرارية: Xprinter XP-365B (منفذ USB)',
-      'جاري فحص منافذ USB الثانوية ومراكز التوزيع...',
-      'تم اكتشاف طابعة فواتير: Epson TM-T20III (منفذ USB)',
-      'اكتمل البحث المحلي بنجاح! تم العثور على طابعتين متصلتين عبر USB وجاهزتين للإضافة.',
-    ];
-
-    let currentStep = 0;
-    const interval = setInterval(() => {
-      currentStep++;
-      setUsbScanProgress((currentStep / messages.length) * 100);
-      setUsbScanMessage(messages[currentStep - 1]);
-
-      if (currentStep === 4) {
-        setScannedUsbPrinters(prev => [
-          ...prev,
-          {
-            id: 'disc-usb-xprinter-' + Date.now(),
-            name: 'Xprinter XP-365B (USB)',
-            type: 'usb',
-            protocol: 'tspl',
-            paperSize: 'label_38x25',
-            isDefaultInvoices: false,
-            isDefaultLabels: true,
-            status: 'online',
-          }
-        ]);
-      }
-
-      if (currentStep === 6) {
-        setScannedUsbPrinters(prev => [
-          ...prev,
-          {
-            id: 'disc-usb-epson-' + Date.now(),
-            name: 'Epson TM-T20III (USB)',
-            type: 'usb',
-            protocol: 'esc_pos',
-            paperSize: '80mm',
-            isDefaultInvoices: true,
-            isDefaultLabels: false,
-            status: 'online',
-          }
-        ]);
-      }
-
-      if (currentStep >= messages.length) {
-        clearInterval(interval);
-        setIsUsbScanning(false);
-      }
-    }, 1000);
   };
 
   // Simulate Printer Connection testing
@@ -3198,6 +3150,114 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
                   </div>
                 </div>
 
+                {/* Real Device Hardware & Unrestricted File Access Permissions */}
+                <div className="space-y-3 pb-4 border-b border-gray-100">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-teal-600 shrink-0" />
+                      <h4 className="font-bold text-xs text-gray-800">صلاحيات عتاد الجهاز والملفات الحقيقية</h4>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={refreshHardwarePermissions}
+                      className="text-[10px] font-bold text-teal-700 hover:text-teal-800 flex items-center gap-1 px-2 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 transition-colors"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>تحديث الحالة</span>
+                    </button>
+                  </div>
+
+                  {hardwareNotice && (
+                    <div
+                      className={`p-2.5 rounded-xl text-[11px] font-bold border leading-relaxed ${
+                        hardwareNotice.type === 'ok'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-amber-50 border-amber-200 text-amber-900'
+                      }`}
+                    >
+                      {hardwareNotice.text}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {([
+                      { key: 'storage' as HardwarePermissionKey, label: 'الوصول الكامل للملفات والمجلدات', icon: HardDrive },
+                      { key: 'camera' as HardwarePermissionKey, label: 'الكاميرا ومسح الباركود', icon: Camera },
+                      { key: 'microphone' as HardwarePermissionKey, label: 'المايكروفون والإملاء الصوتي', icon: Mic },
+                      { key: 'bluetooth' as HardwarePermissionKey, label: 'طابعات وأجهزة البلوتوث', icon: Bluetooth },
+                      { key: 'usb' as HardwarePermissionKey, label: 'منافذ وطابعات USB', icon: Usb },
+                      { key: 'serial' as HardwarePermissionKey, label: 'المنافذ التسلسلية (COM)', icon: Cpu },
+                      { key: 'notifications' as HardwarePermissionKey, label: 'إشعارات النظام', icon: Bell },
+                      { key: 'contacts' as HardwarePermissionKey, label: 'جهات اتصال الجهاز', icon: Users },
+                    ]).map(({ key, label, icon: Icon }) => {
+                      const state = permissionsStatus[key] || 'prompt';
+                      const info = hardwarePermissionsMap[key];
+                      const isGranted = state === 'granted';
+                      const isDenied = state === 'denied';
+                      const isUnsupported = state === 'unsupported';
+                      const isLoading = requestingHardwareKey === key;
+
+                      return (
+                        <div
+                          key={key}
+                          className={`p-2.5 rounded-2xl border flex flex-col justify-between gap-2 ${
+                            isGranted
+                              ? 'bg-emerald-50/60 border-emerald-200'
+                              : isDenied
+                              ? 'bg-rose-50/60 border-rose-200'
+                              : 'bg-gray-50 border-gray-200'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <Icon className={`w-3.5 h-3.5 shrink-0 ${isGranted ? 'text-emerald-600' : 'text-teal-600'}`} />
+                              <span className="text-[11px] font-bold text-gray-800 truncate">{label}</span>
+                            </div>
+                            <span
+                              className={`px-1.5 py-0.5 rounded-md text-[9px] font-bold shrink-0 ${
+                                isGranted
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : isDenied
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : isUnsupported
+                                  ? 'bg-gray-200 text-gray-600'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {isGranted ? 'مفعّلة' : isDenied ? 'مرفوضة' : isUnsupported ? 'غير مدعومة' : 'بحاجة إذن'}
+                            </span>
+                          </div>
+                          {info?.details && (
+                            <div className="text-[10px] text-teal-700 font-medium truncate">
+                              {info.details}
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            disabled={isLoading || isUnsupported}
+                            onClick={() => handleRequestHardwarePermission(key)}
+                            className={`w-full py-1.5 px-2.5 rounded-xl text-[10px] font-bold transition-colors ${
+                              isGranted
+                                ? 'bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                : 'bg-slate-800 hover:bg-slate-900 disabled:opacity-45 text-white'
+                            }`}
+                          >
+                            {isLoading
+                              ? 'جاري الطلب...'
+                              : isGranted
+                              ? key === 'storage'
+                                ? 'تغيير مجلد الحفظ المباشر'
+                                : key === 'bluetooth' || key === 'usb' || key === 'serial'
+                                ? 'ربط جهاز إضافي'
+                                : 'تم التفعيل ✓'
+                              : 'منح الصلاحية الآن'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {/* Clear Local Cache */}
                 <div className="space-y-3">
                   <button
@@ -3733,26 +3793,6 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
 
             {/* Action buttons inside modal */}
             <div className="space-y-3">
-              {isInIframe && (
-                <div className="bg-amber-50 border border-amber-200/70 p-3.5 rounded-2xl text-[11px] text-amber-800 text-right font-sans space-y-2 leading-relaxed">
-                  <div className="font-bold flex items-center gap-1 text-amber-950">
-                    <AlertTriangle className="w-4 h-4 text-amber-600" />
-                    <span>تنبيه بيئة التجربة (iFrame)</span>
-                  </div>
-                  <p>
-                    تمنع متصفحات الويب الحديثة تفعيل نوافذ الطباعة بشكل كامل عند وجود التطبيق داخل إطار معاينة (iFrame). لكي تعمل ميزة الطباعة لديك بنجاح، يرجى فتح التطبيق في نافذة مستقلة:
-                  </p>
-                  <a
-                    href={window.location.href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs py-1.5 px-3 rounded-lg transition-colors no-print"
-                  >
-                    <span>افتح التطبيق في نافذة جديدة مستقلة للطباعة ↗</span>
-                  </a>
-                </div>
-              )}
-
               <button
                 type="button"
                 onClick={() => handlePrintElement('test-receipt-print-modal', 'معاينة إيصال تجريبي')}
@@ -4026,26 +4066,6 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
 
             {/* Action buttons inside modal */}
             <div className="space-y-3">
-              {isInIframe && (
-                <div className="bg-amber-50 border border-amber-200/70 p-3 rounded-2xl text-[11px] text-amber-800 text-right leading-relaxed">
-                  <div className="font-bold flex items-center gap-1 text-amber-950">
-                    <AlertTriangle className="w-4 h-4 text-amber-600" />
-                    <span>تنبيه بيئة التجربة (iFrame)</span>
-                  </div>
-                  <p className="mt-1">
-                    تمنع متصفحات الويب الحديثة تفعيل نوافذ الطباعة بشكل كامل داخل إطارات المعاينة. للقيام بعملية طباعة حقيقية ممتازة لملصق الباركود، يرجى فتح النظام في نافذة مستقلة أولاً:
-                  </p>
-                  <a
-                    href={window.location.href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs py-1.5 px-3 rounded-lg transition-colors mt-2"
-                  >
-                    <span>افتح النظام في نافذة جديدة مستقلة للطباعة ↗</span>
-                  </a>
-                </div>
-              )}
-
               <button
                 type="button"
                 onClick={() => handlePrintElement('test-label-print-modal', 'معاينة ملصق باركود تجريبي')}

@@ -606,7 +606,6 @@ export const NamesBackupModal: React.FC<NamesBackupModalProps> = ({ onClose }) =
               )}
               <input
                 type="file"
-                accept=".vcf,.xlsx,.xls,.json"
                 className="hidden"
                 ref={fileInputRef}
                 onChange={handleImportFile}

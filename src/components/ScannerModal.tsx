@@ -107,7 +107,8 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({
   const hasLockedRef = useRef(false);
   const lastUnmatchedRef = useRef<{ raw: string; at: number }>({ raw: '', at: 0 });
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const usbInputRef = useRef<HTMLInputElement>(null);
+  const usbInputRef = useRef<HTMLTextAreaElement>(null);
+  const usbFlushTimerRef = useRef<number | null>(null);
 
   const onScanRef = useRef(onScan);
   onScanRef.current = onScan;
@@ -544,14 +545,52 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({
     }
   };
 
+  useEffect(() => {
+    return () => {
+      if (usbFlushTimerRef.current !== null) {
+        window.clearTimeout(usbFlushTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (usbFlushTimerRef.current !== null) {
+      window.clearTimeout(usbFlushTimerRef.current);
+      usbFlushTimerRef.current = null;
+    }
     const rawInput = manualCode.trim();
     if (!rawInput) {
       setScanHint('يرجى إدخال أو مسح رقم طلب صحيح.');
       return;
     }
     handleDetectedCode(rawInput);
+  };
+
+  const handleUsbInputKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key !== 'Enter') return;
+    const current = (e.currentTarget.value || '').trim();
+    if (!current) {
+      e.preventDefault();
+      return;
+    }
+    const looksStructured = /[:：]/.test(current) && !/^https?:\/\//i.test(current);
+    if (looksStructured) {
+      // Allow multi-line USB 2D QR scanner to finish sending all lines before resolving to orderId
+      if (usbFlushTimerRef.current !== null) {
+        window.clearTimeout(usbFlushTimerRef.current);
+      }
+      usbFlushTimerRef.current = window.setTimeout(() => {
+        usbFlushTimerRef.current = null;
+        const fullText = (usbInputRef.current?.value || '').trim();
+        if (fullText) {
+          handleDetectedCode(fullText);
+        }
+      }, 220);
+      return;
+    }
+    e.preventDefault();
+    handleDetectedCode(current);
   };
 
   const handleCopyCode = async (code: string) => {
@@ -1019,14 +1058,16 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({
                   </form>
                 )}
 
-                <button
-                  type="button"
-                  onClick={() => onScanRef.current(resolution.normalizedCode)}
-                  className="w-full py-2 bg-white hover:bg-gray-50 border border-gray-200 text-gray-700 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Package className="w-3.5 h-3.5 text-gray-500" />
-                  <span>بحث في الطلبات بهذا الرمز على أي حال</span>
-                </button>
+                {resolution.matchedOrder?.id && (
+                  <button
+                    type="button"
+                    onClick={() => onScanRef.current(resolution.matchedOrder!.id)}
+                    className="w-full py-2 bg-white hover:bg-gray-50 border border-gray-200 text-gray-700 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Package className="w-3.5 h-3.5 text-gray-500" />
+                    <span>إدخال رقم الطلب فقط ({resolution.matchedOrder.id})</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1162,21 +1203,33 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({
                 <div className="space-y-1">
                   <h4 className="text-sm font-bold text-gray-900">قارئ الباركود السلكي (USB / Bluetooth)</h4>
                   <p className="text-xs text-gray-500 max-w-sm">
-                    وجّه جهاز السكانر مباشرة نحو بطاقة الزبون أو ملصق الجهاز — سيتم التعرف على الكود فوراً
+                    وجّه قارئ الباركود مباشرة نحو الرمز — سيتم استخراج رقم الطلب فقط من السجلات وإدخاله تلقائياً
                   </p>
                 </div>
                 <form onSubmit={handleManualSubmit} className="w-full max-w-sm flex items-center gap-2">
-                  <input
+                  <textarea
                     ref={usbInputRef}
-                    type="text"
+                    rows={1}
                     value={manualCode}
                     onChange={(e) => {
-                      setManualCode(e.target.value);
+                      const val = e.target.value;
+                      setManualCode(val);
                       if (scanHint) setScanHint(null);
+                      if (usbFlushTimerRef.current !== null) {
+                        window.clearTimeout(usbFlushTimerRef.current);
+                        usbFlushTimerRef.current = window.setTimeout(() => {
+                          usbFlushTimerRef.current = null;
+                          const fullText = (usbInputRef.current?.value || '').trim();
+                          if (fullText) {
+                            handleDetectedCode(fullText);
+                          }
+                        }, 220);
+                      }
                     }}
-                    placeholder="امسح بـ USB أو اكتب الكود واضغط Enter"
+                    onKeyDown={handleUsbInputKeyDown}
+                    placeholder="امسح بـ USB أو اكتب رقم الطلب واضغط Enter"
                     dir="ltr"
-                    className="flex-1 bg-white border border-gray-300 rounded-xl px-3.5 py-2.5 text-sm font-mono text-center focus:outline-none focus:ring-2 focus:ring-teal-500"
+                    className="flex-1 bg-white border border-gray-300 rounded-xl px-3.5 py-2.5 text-sm font-mono text-center focus:outline-none focus:ring-2 focus:ring-teal-500 resize-none overflow-hidden"
                   />
                   <button
                     type="submit"
@@ -1214,7 +1267,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({
                       setManualCode(e.target.value);
                       if (scanHint) setScanHint(null);
                     }}
-                    placeholder="أو اكتب / امسح بـ USB رقم الطلب أو الهاتف..."
+                    placeholder="أو اكتب / امسح بـ USB رقم الطلب..."
                     dir="ltr"
                     className="flex-1 bg-white border border-gray-200 rounded-xl px-3 py-2 text-xs font-mono text-right focus:outline-none focus:ring-2 focus:ring-teal-500"
                   />

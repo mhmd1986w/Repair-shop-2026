@@ -2090,7 +2090,7 @@ export default function App() {
                       onSendWhatsAppReminder={handleSendWhatsAppReminder}
                       overdueOrders={getOverdueMaintenanceOrders()}
                       onScanClick={() => setIsScannerOpen(true)}
-                      initialSearchTerm={dashboardSearchTerm}
+                      initialSearchTerm={activeTab === 'dashboard' ? dashboardSearchTerm : ''}
                       onClearInitialSearch={() => setDashboardSearchTerm('')}
                       onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
                       canAddOrder={currentUser?.permissions ? currentUser.permissions.add_orders : true}
@@ -2125,7 +2125,7 @@ export default function App() {
                       onTriggerDelivery={handleTriggerDelivery}
                       onLogNotification={handleLogNotification}
                       onScanClick={() => setIsScannerOpen(true)}
-                      initialSearchTerm={ordersSearchTerm}
+                      initialSearchTerm={activeTab === 'orders' ? ordersSearchTerm : ''}
                       onClearInitialSearch={() => setOrdersSearchTerm('')}
                       initialStatusFilter={ordersStatusFilter}
                       onClearInitialStatusFilter={() => setOrdersStatusFilter('')}
@@ -2159,7 +2159,7 @@ export default function App() {
                       onTriggerDelivery={handleTriggerDelivery}
                       onLogNotification={handleLogNotification}
                       onScanClick={() => setIsScannerOpen(true)}
-                      initialSearchTerm={ordersSearchTerm}
+                      initialSearchTerm={activeTab === 'completed' ? ordersSearchTerm : ''}
                       onClearInitialSearch={() => setOrdersSearchTerm('')}
                       initialStatusFilter={ordersStatusFilter}
                       onClearInitialStatusFilter={() => setOrdersStatusFilter('')}
@@ -2187,7 +2187,7 @@ export default function App() {
                       onSaveCustomer={handleSaveCustomer}
                       onDeleteCustomer={handleDeleteCustomer}
                       onScanClick={() => setIsScannerOpen(true)}
-                      initialSearchTerm={contactsSearchTerm}
+                      initialSearchTerm={activeTab === 'contacts' ? contactsSearchTerm : ''}
                       onClearInitialSearch={() => setContactsSearchTerm('')}
                       currentUser={currentUser}
                       onClearNames={handleClearNames}
@@ -2284,7 +2284,7 @@ export default function App() {
               return;
             }
 
-            setOrdersStatusFilter('all');
+            // Strictly fill ONLY the orderId in the active orders/completed search field
             setOrdersSearchTerm(orderId);
             if (foundOrder) {
               const isCompleted =

@@ -31,8 +31,10 @@ import {
   buildCustomerId,
   buildCustomerQrPayload,
   generateUniqueCustomerBarcode,
+  isScannedQrOrUrlPayload,
   normalizeCustomerNameKey,
   phonesMatch,
+  resolveScannedOrderId,
   sanitizeCustomCustomerBarcode,
 } from '../utils/customerBarcode';
 
@@ -411,7 +413,27 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
               type="text"
               placeholder="ابحث بالاسم، الهاتف، أو رقم الطلب..."
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (isScannedQrOrUrlPayload(val)) {
+                  const resolvedId = resolveScannedOrderId(val, orders, customers);
+                  if (resolvedId) {
+                    setSearchTerm(resolvedId);
+                    return;
+                  }
+                }
+                setSearchTerm(val);
+              }}
+              onPaste={(e) => {
+                const pasted = e.clipboardData?.getData('text') || '';
+                if (isScannedQrOrUrlPayload(pasted)) {
+                  const resolvedId = resolveScannedOrderId(pasted, orders, customers);
+                  if (resolvedId) {
+                    e.preventDefault();
+                    setSearchTerm(resolvedId);
+                  }
+                }
+              }}
               className="w-full bg-gray-50 border border-gray-200 rounded-xl py-2.5 px-4 pr-10 pl-10 text-xs font-sans focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white transition-all"
             />
             <Search className="absolute right-3.5 top-2.5 text-gray-400 w-4 h-4" />

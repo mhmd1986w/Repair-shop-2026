@@ -1,10 +1,11 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Download, Upload, CheckSquare, Square, FileJson, FileSpreadsheet, X, AlertTriangle, CheckCircle2, RefreshCw, FolderDown, Share2, ExternalLink, HardDrive, ShieldCheck } from 'lucide-react';
+import { Download, Upload, CheckSquare, FileJson, FileSpreadsheet, X, AlertTriangle, RefreshCw, HardDrive, ShieldCheck } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { dbService, LocalStorageDB } from '../lib/firebase';
 import { isContactOrder } from '../types';
-import { saveFileToDevice, excelWorkbookToBlob, shareFile, isRunningInIframe, SaveFileResult } from '../utils/fileSaver';
+import { saveFileToDeviceSync, excelWorkbookToBlobAndDataUrl, SaveFileResult } from '../utils/fileSaver';
 import { AllFilesPermissionStatus, checkAllFilesAccessPermission, requestAllFilesAccessPermission } from '../utils/storagePermissions';
+import { BackupExportResultView } from './BackupExportResultView';
 
 interface BackupModalProps {
   onClose: () => void;
@@ -42,7 +43,6 @@ export const BackupModal: React.FC<BackupModalProps> = ({ onClose, onSuccess }) 
   }, []);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const inIframe = isRunningInIframe();
 
   const toggleAll = (val: boolean) => {
     setSelSettings(val);
@@ -116,11 +116,11 @@ export const BackupModal: React.FC<BackupModalProps> = ({ onClose, onSuccess }) 
 
         setExportBlob({ blob, mime: mimeType, name: fileName });
 
-        const result = await saveFileToDevice(
-          blob, 
-          fileName, 
-          mimeType, 
-          'نسخة احتياطية لقاعدة البيانات (JSON)'
+        const result = saveFileToDeviceSync(
+          blob,
+          fileName,
+          mimeType,
+          { textContent: jsonString }
         );
 
         setIsExporting(false);
@@ -171,17 +171,17 @@ export const BackupModal: React.FC<BackupModalProps> = ({ onClose, onSuccess }) 
           XLSX.utils.book_append_sheet(wb, ws, "الاشارات");
         }
 
-        const blob = excelWorkbookToBlob(wb);
+        const { blob, dataUrl } = excelWorkbookToBlobAndDataUrl(wb);
         const fileName = `backup_${dateStr}.xlsx`;
         const mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
         setExportBlob({ blob, mime: mimeType, name: fileName });
 
-        const result = await saveFileToDevice(
-          blob, 
-          fileName, 
-          mimeType, 
-          'نسخة احتياطية لقاعدة البيانات (Excel)'
+        const result = saveFileToDeviceSync(
+          blob,
+          fileName,
+          mimeType,
+          { dataUrl }
         );
 
         setIsExporting(false);
@@ -203,47 +203,61 @@ export const BackupModal: React.FC<BackupModalProps> = ({ onClose, onSuccess }) 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    
+    setExportNotice(null);
+
+    const lowerName = file.name.toLowerCase();
+    const isLikelyJson = lowerName.endsWith('.json') || file.type.includes('json');
+
     const reader = new FileReader();
     reader.onload = async (evt) => {
       try {
         const content = evt.target?.result;
         if (!content) return;
-        
+
         let importedData: any = {};
-        
-        if (file.name.endsWith('.json')) {
-          importedData = JSON.parse(content as string);
-        } else if (file.name.endsWith('.xlsx') || file.name.endsWith('.xls')) {
-          const data = new Uint8Array(content as ArrayBuffer);
-          const wb = XLSX.read(data, { type: 'array' });
-          
-          importedData = {};
-          
-          if (wb.SheetNames.includes('الاعدادات')) {
-            const arr: any[] = XLSX.utils.sheet_to_json(wb.Sheets['الاعدادات']);
-            importedData.settings = {};
-            arr.forEach(row => { if (row.Key) importedData.settings[row.Key] = row.Value; });
-          }
-          if (wb.SheetNames.includes('معلومات المركز')) {
-            const arr: any[] = XLSX.utils.sheet_to_json(wb.Sheets['معلومات المركز']);
-            if (arr.length > 0) importedData.centerInfo = arr[0];
-          }
-          if (wb.SheetNames.includes('الاسماء')) {
-            importedData.contacts = XLSX.utils.sheet_to_json(wb.Sheets['الاسماء']);
-          }
-          if (wb.SheetNames.includes('العملاء')) {
-            importedData.orders = XLSX.utils.sheet_to_json(wb.Sheets['العملاء']);
-          }
-          if (wb.SheetNames.includes('الرسائل')) {
-            importedData.templates = XLSX.utils.sheet_to_json(wb.Sheets['الرسائل']);
-          }
-          if (wb.SheetNames.includes('الاشارات')) {
-            importedData.logs = XLSX.utils.sheet_to_json(wb.Sheets['الاشارات']);
-          }
+
+        if (isLikelyJson && typeof content === 'string') {
+          importedData = JSON.parse(content);
         } else {
-          alert('صيغة الملف غير مدعومة');
-          return;
+          const data = new Uint8Array(content as ArrayBuffer);
+          // Also inspect UTF-8 text first in case a JSON backup was saved without a .json extension
+          let parsedAsJson = false;
+          try {
+            const decoded = new TextDecoder('utf-8').decode(data).trim();
+            if (decoded.startsWith('{') || decoded.startsWith('[')) {
+              importedData = JSON.parse(decoded);
+              parsedAsJson = true;
+            }
+          } catch {
+            parsedAsJson = false;
+          }
+
+          if (!parsedAsJson) {
+            const wb = XLSX.read(data, { type: 'array' });
+            importedData = {};
+
+            if (wb.SheetNames.includes('الاعدادات')) {
+              const arr: any[] = XLSX.utils.sheet_to_json(wb.Sheets['الاعدادات']);
+              importedData.settings = {};
+              arr.forEach(row => { if (row.Key) importedData.settings[row.Key] = row.Value; });
+            }
+            if (wb.SheetNames.includes('معلومات المركز')) {
+              const arr: any[] = XLSX.utils.sheet_to_json(wb.Sheets['معلومات المركز']);
+              if (arr.length > 0) importedData.centerInfo = arr[0];
+            }
+            if (wb.SheetNames.includes('الاسماء')) {
+              importedData.contacts = XLSX.utils.sheet_to_json(wb.Sheets['الاسماء']);
+            }
+            if (wb.SheetNames.includes('العملاء')) {
+              importedData.orders = XLSX.utils.sheet_to_json(wb.Sheets['العملاء']);
+            }
+            if (wb.SheetNames.includes('الرسائل')) {
+              importedData.templates = XLSX.utils.sheet_to_json(wb.Sheets['الرسائل']);
+            }
+            if (wb.SheetNames.includes('الاشارات')) {
+              importedData.logs = XLSX.utils.sheet_to_json(wb.Sheets['الاشارات']);
+            }
+          }
         }
         
         // Apply imported data based on selections
@@ -287,20 +301,21 @@ export const BackupModal: React.FC<BackupModalProps> = ({ onClose, onSuccess }) 
           await Promise.all(importedData.logs.map((l: any) => dbService.saveNotificationLog(l)));
         }
         
-        alert('تم الاستيراد بنجاح! سيتم إعادة تحميل النظام.');
-        window.location.reload();
+        setExportNotice('تم الاستيراد بنجاح! جاري إعادة تحميل النظام...');
+        setTimeout(() => window.location.reload(), 600);
         
       } catch (err) {
         console.error(err);
-        alert('حدث خطأ أثناء قراءة الملف.');
+        setExportNotice('تعذر قراءة الملف المحدد. تأكد أنه ملف نسخة احتياطية صالح (JSON أو Excel).');
       }
     };
     
-    if (file.name.endsWith('.json')) {
+    if (isLikelyJson) {
       reader.readAsText(file);
     } else {
       reader.readAsArrayBuffer(file);
     }
+    e.target.value = '';
   };
 
   const CheckboxRow = ({ label, checked, onChange }: { label: string, checked: boolean, onChange: (c: boolean) => void }) => (
@@ -332,113 +347,18 @@ export const BackupModal: React.FC<BackupModalProps> = ({ onClose, onSuccess }) 
         </div>
 
         <div className="p-6">
-          {/* 1. SUCCESS EXPORT VIEW */}
+          {/* 1. SUCCESS EXPORT VIEW (same-interface unified saver) */}
           {exportResult ? (
-            <div className="space-y-5 animate-in fade-in duration-200 text-right">
-              <div className="w-16 h-16 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto">
-                <CheckCircle2 className="w-9 h-9 stroke-[2.2]" />
-              </div>
-
-              <div className="text-center space-y-1">
-                <h4 className="font-bold text-lg text-gray-800">
-                  {exportResult.method === 'picker' 
-                    ? 'تم حفظ النسخة الاحتياطية على جهازك بنجاح! 🎉' 
-                    : 'تم تجهيز ملف النسخة الاحتياطية بنجاح! 💾'}
-                </h4>
-                <p className="text-xs text-gray-500 font-medium">
-                  {exportResult.method === 'picker' 
-                    ? 'تم تخزين الملف في المجلد الذي اخترته على ذاكرة جهازك.' 
-                    : 'إذا لم يبدأ التنزيل أو لم تفتح نافذة المجلد تلقائياً، يمكنك الضغط على الزر أدناه لحفظه مباشرة.'}
-                </p>
-              </div>
-
-              {/* File Info Box */}
-              <div className="bg-gray-50 p-4 rounded-2xl border border-gray-200 space-y-2 text-xs font-sans">
-                <div className="flex justify-between items-center">
-                  <span className="text-gray-500">اسم الملف:</span>
-                  <span className="font-mono font-bold text-gray-800 dir-ltr text-left">{exportResult.fileName}</span>
-                </div>
-                {exportResult.fileSizeFormatted && (
-                  <div className="flex justify-between items-center">
-                    <span className="text-gray-500">حجم الملف:</span>
-                    <span className="font-bold text-teal-700">{exportResult.fileSizeFormatted}</span>
-                  </div>
-                )}
-                <div className="flex justify-between items-center">
-                  <span className="text-gray-500">طريقة الحفظ:</span>
-                  <span className="font-bold text-gray-700">
-                    {exportResult.method === 'picker' ? '📁 اختيار مجلد مباشر (Save As)' : '📥 تنزيل مباشر لذاكرة الجهاز'}
-                  </span>
-                </div>
-              </div>
-
-              {/* Fallback direct download button */}
-              {exportResult.url && (
-                <div className="space-y-2">
-                  <a
-                    href={exportResult.url}
-                    download={exportResult.fileName}
-                    className="w-full py-3.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-2xl transition-all flex justify-center items-center gap-2 shadow-lg shadow-teal-500/25 text-xs"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>تنزيل الملف مباشرة وحفظه على الذاكرة 💾</span>
-                  </a>
-
-                  {exportBlob && (
-                    <button
-                      type="button"
-                      onClick={() => shareFile(exportBlob.blob, exportBlob.name, exportBlob.mime)}
-                      className="w-full py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold rounded-xl border border-indigo-200/80 transition-colors flex justify-center items-center gap-2 text-xs"
-                    >
-                      <Share2 className="w-4 h-4" />
-                      <span>📲 حفظ في إدارة ملفات الهاتف / مشاركة</span>
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {/* Notice for iframe */}
-              {inIframe && (
-                <div className="bg-amber-50 border border-amber-200/80 p-3 rounded-2xl text-right text-xs text-amber-900 space-y-1.5 leading-relaxed">
-                  <div className="font-bold flex items-center gap-1.5 text-amber-950">
-                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                    <span>تنبيه بيئة العرض (iFrame):</span>
-                  </div>
-                  <p className="text-[11px] text-amber-800">
-                    إذا كان متصفحك يمنع ظهور نافذة اختيار المجلد تلقائياً بسبب إطار المعاينة، يمكنك فتح التطبيق في نافذة مستقلة كاملة:
-                  </p>
-                  <a
-                    href={window.location.href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-teal-700 font-bold text-xs hover:underline pt-0.5"
-                  >
-                    <span>افتح التطبيق في نافذة جديدة مستقلة</span>
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </a>
-                </div>
-              )}
-
-              <div className="flex gap-2 pt-2 border-t border-gray-100">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExportResult(null);
-                    setMode('export');
-                  }}
-                  className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-xl text-xs transition-colors"
-                >
-                  تصدير نسخة أخرى
-                </button>
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="flex-1 py-3 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-xs transition-colors shadow-sm"
-                >
-                  تم الانتهاء
-                </button>
-              </div>
-            </div>
+            <BackupExportResultView
+              result={exportResult}
+              blobInfo={exportBlob}
+              title="تم تجهيز وحفظ النسخة الاحتياطية بنجاح! 💾"
+              onExportAgain={() => {
+                setExportResult(null);
+                setMode('export');
+              }}
+              onClose={onClose}
+            />
           ) : mode === 'select' ? (
             /* 2. SELECT MODE VIEW */
             <div className="space-y-4">
@@ -566,10 +486,9 @@ export const BackupModal: React.FC<BackupModalProps> = ({ onClose, onSuccess }) 
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                     <span>تنبيه: استيراد البيانات سيقوم بدمج أو استبدال البيانات الحالية للخيارات المحددة. يرجى أخذ نسخة احتياطية أولاً.</span>
                   </div>
-                  <input 
-                    type="file" 
-                    accept=".json,.xlsx,.xls" 
-                    className="hidden" 
+                  <input
+                    type="file"
+                    className="hidden"
                     ref={fileInputRef}
                     onChange={handleImportFile}
                   />

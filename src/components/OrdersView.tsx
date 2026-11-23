@@ -61,7 +61,7 @@ import {
   renderPrintableBarcodeSvg
 } from '../utils/barcode';
 import { renderAlphanumericQrSvg } from '../utils/qrAlphanumeric';
-import { buildOrderCustomerQrPayload, normalizeCustomerNameKey, phonesMatch } from '../utils/customerBarcode';
+import { buildOrderCustomerQrPayload, isScannedQrOrUrlPayload, normalizeCustomerNameKey, phonesMatch, resolveScannedOrderId } from '../utils/customerBarcode';
 import { PrintFormatToolbar } from './PrintFormatToolbar';
 import { PrintFormatConfig, getStoredReceiptFormat, getStoredLabelFormat, ARABIC_FONTS, RECEIPT_FONT_SIZES, LABEL_FONT_SIZES } from '../utils/printFormatting';
 import {
@@ -485,14 +485,6 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       window.removeEventListener('storage', handleStorageChange);
     };
   }, [showPrintLabel]);
-
-  const isInIframe = (() => {
-    try {
-      return window.self !== window.top;
-    } catch (e) {
-      return true;
-    }
-  })();
 
   // Helper to load default printers from localStorage
   const getDefaultPrinter = (forType: 'invoices' | 'labels') => {
@@ -1369,7 +1361,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       onSaveOrder(updatedOrder);
       setSelectedOrder(updatedOrder);
     } else {
-      // Add new (Reception)
+      // Add new (Reception): save data and dispatch notification directly without opening PreNotificationModal
+      const now = Date.now();
       const newId = formBarcodeId || generateNewId(formBarcodePrefix);
       const baseNewOrder: MaintenanceOrder = {
         id: newId,
@@ -1382,12 +1375,12 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         serialNumber: formSerialNumber.trim(),
         faultDescription: formFaultDescription.trim(),
         estimatedCost: baseCostVal,
-        extraCost: extraCostVal,
-        extraCostReason: formExtraCostReason.trim(),
+        extraCost: 0,
+        extraCostReason: '',
         advancePayment: advanceVal,
-        waitingPartsDetails: formWaitingPartsDetails.trim(),
-        waitingPartsExpectedDate: formWaitingPartsExpectedDate.trim(),
-        customVariables: mergedVars,
+        waitingPartsDetails: '',
+        waitingPartsExpectedDate: '',
+        customVariables: [],
         currency: resolvedCurrency,
         expectedDeliveryDate: formExpectedDeliveryDate,
         status: DeviceStatus.RECEIVED,
@@ -1395,14 +1388,42 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         statusUpdateText: formStatusUpdateText.trim(),
         technician: formTechnician.trim(),
         photos: formPhotos,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
+        createdAt: now,
+        updatedAt: now,
         statusHistory: []
       };
 
+      const receivedTemplate =
+        templates.find((t) => t.id === 'received') ||
+        templates.find((t) => t.statusTrigger === DeviceStatus.RECEIVED);
+
+      const finalMessage = receivedTemplate
+        ? formatNotification(receivedTemplate, baseNewOrder, appUrl, {
+            statusNote: formStatusUpdateText.trim() || undefined,
+            includeDynamicExtras: true,
+          }).whatsapp
+        : (() => {
+            const fin = getOrderFinancials(baseNewOrder, resolvedCurrency);
+            const trackingLink = `${appUrl || window.location.origin}?track=${baseNewOrder.id}`;
+            return [
+              `مرحباً أ/ *${baseNewOrder.customerName}* 👋`,
+              '',
+              `تم استلام جهازك *${baseNewOrder.deviceType} ${baseNewOrder.brandModel}* بنجاح في مركز الصيانة.`,
+              `- *رقم الطلب:* \`${baseNewOrder.id}\``,
+              `- *العطل:* ${baseNewOrder.faultDescription}`,
+              `- *التكلفة الإجمالية:* ${fin.totalCost} ${fin.currency}`,
+              ...(fin.advancePayment > 0
+                ? [`- *العربون المدفوع:* ${fin.advancePayment} ${fin.currency} | *المتبقي:* ${fin.remainingCost} ${fin.currency}`]
+                : []),
+              '',
+              `للتتبع المباشر: ${trackingLink}`,
+            ].join('\n');
+          })();
+
       const receptionSnapshot = buildStatusHistorySnapshot(baseNewOrder, {
-        statusNote: 'تم استقبال الجهاز في المحل وتسجيل الطلب بنجاح.',
-        notificationChannel: 'none',
+        statusNote: formStatusUpdateText.trim() || 'تم استقبال الجهاز في المحل وتسجيل الطلب بنجاح.',
+        sentMessage: finalMessage,
+        notificationChannel: 'whatsapp',
         currency: resolvedCurrency,
       });
 
@@ -1411,7 +1432,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         statusHistory: [
           {
             status: DeviceStatus.RECEIVED,
-            timestamp: Date.now(),
+            timestamp: now,
             note: 'تم استقبال الجهاز في المحل وتسجيل الطلب بنجاح.',
             updatedBy: currentUser?.displayName || 'موظف الاستقبال',
             snapshot: receptionSnapshot,
@@ -1419,13 +1440,30 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         ]
       };
 
+      // 1. Save order and keep it selected
       onSaveOrder(newOrder);
-      
-      // Open pre-send notification modal allowing review of path, diagnosis, price and message text
-      setPreNotificationTarget({
-        order: newOrder,
-        targetStatus: DeviceStatus.RECEIVED,
-        targetTemplateId: 'received'
+      setSelectedOrder(newOrder);
+
+      // 2. Dispatch WhatsApp message directly & log notification
+      const url = getWhatsAppLink(newOrder.customerPhone, finalMessage);
+      openWhatsAppDirectly(newOrder.customerPhone, finalMessage);
+
+      onLogNotification(
+        newOrder.id,
+        newOrder.customerName,
+        newOrder.customerPhone,
+        'whatsapp',
+        finalMessage,
+        `تسجيل طلب صيانة جديد (${getStatusArabicLabel(DeviceStatus.RECEIVED)})`,
+        receptionSnapshot
+      );
+
+      setWhatsappModal({
+        url,
+        orderId: newOrder.id,
+        customerName: newOrder.customerName,
+        phone: newOrder.customerPhone,
+        text: finalMessage
       });
     }
     
@@ -1905,7 +1943,27 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 type="text"
                 placeholder="ابحث باسم العميل، الهاتف، الموديل أو رقم الطلب..."
                 value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (isScannedQrOrUrlPayload(val)) {
+                    const resolvedId = resolveScannedOrderId(val, orders, customers);
+                    if (resolvedId) {
+                      setSearchTerm(resolvedId);
+                      return;
+                    }
+                  }
+                  setSearchTerm(val);
+                }}
+                onPaste={(e) => {
+                  const pasted = e.clipboardData?.getData('text') || '';
+                  if (isScannedQrOrUrlPayload(pasted)) {
+                    const resolvedId = resolveScannedOrderId(pasted, orders, customers);
+                    if (resolvedId) {
+                      e.preventDefault();
+                      setSearchTerm(resolvedId);
+                    }
+                  }
+                }}
                 className="w-full bg-gray-50 border border-gray-200 rounded-2xl py-3 px-4 pr-11 pl-12 text-xs font-sans focus:outline-none focus:ring-2 focus:ring-teal-500 focus:bg-white text-gray-800"
               />
               <Search className="absolute right-4 top-3.5 text-gray-400 w-4 h-4" />
@@ -2771,26 +2829,6 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               </div>
             )}
 
-            {isInIframe && (
-              <div className="bg-amber-50 border border-amber-200/70 p-2.5 rounded-xl text-[9px] text-amber-800 text-right font-sans space-y-1 leading-relaxed no-print">
-                <div className="font-bold flex items-center gap-1 text-amber-950">
-                  <AlertTriangle className="w-3 h-3 text-amber-600" />
-                  <span>تنبيه بيئة المعاينة (iFrame):</span>
-                </div>
-                <p>
-                  يمنع المتصفح نوافذ الطباعة داخل بيئة المعاينة. للطباعة الناجحة، افتح البرنامج في نافذة جديدة:
-                </p>
-                <a
-                  href={window.location.href}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-teal-700 hover:text-teal-800 font-bold underline text-[9.5px] no-print"
-                >
-                  فتح في نافذة مستقلة للطباعة ↗
-                </a>
-              </div>
-            )}
-
             {/* Modal footer print and close buttons */}
             <div className="flex gap-2">
               <button
@@ -3224,26 +3262,6 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               </div>
             )}
 
-            {isInIframe && (
-              <div className="bg-amber-50 border border-amber-200/70 p-3.5 rounded-2xl text-[10px] text-amber-800 text-right font-sans space-y-1.5 leading-relaxed no-print">
-                <div className="font-bold flex items-center gap-1 text-amber-950">
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                  <span>تنبيه بيئة المعاينة (iFrame):</span>
-                </div>
-                <p>
-                  يمنع المتصفح نوافذ الطباعة داخل بيئة المعاينة. للطباعة الناجحة، افتح البرنامج في نافذة جديدة:
-                </p>
-                <a
-                  href={window.location.href}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs py-1.5 px-3 rounded-lg transition-colors no-print"
-                >
-                  فتح البرنامج في نافذة مستقلة للطباعة ↗
-                </a>
-              </div>
-            )}
-
             {/* Modal Actions */}
             <div className="flex flex-wrap gap-2.5 pt-4 border-t border-gray-100 no-print">
               <button
@@ -3598,9 +3616,10 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                     <input
                       type="number"
                       min={0}
+                      step="any"
                       placeholder="200"
                       value={formEstimatedCost}
-                      onChange={(e) => setFormEstimatedCost(e.target.value === '' ? '' : (parseInt(e.target.value) || 0))}
+                      onChange={(e) => setFormEstimatedCost(e.target.value === '' ? '' : (Number(e.target.value) || 0))}
                       className="flex-grow bg-gray-50 border border-gray-200 rounded-xl py-2.5 px-3.5 text-xs focus:outline-none focus:ring-2 focus:ring-teal-500 focus:bg-white text-gray-800 font-bold font-mono"
                     />
                     <select
@@ -3642,129 +3661,217 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 </div>
               </div>
 
-              {/* Additional Costs, Advance Payment, Waiting Parts & Custom Variables during Reception / Edit */}
-              <div className="bg-amber-50/50 border border-amber-200/70 rounded-2xl p-3.5 space-y-3">
-                <div className="flex items-center justify-between border-b border-amber-200/50 pb-1.5">
-                  <span className="font-sans font-extrabold text-xs text-amber-950 flex items-center gap-1.5">
-                    <PlusCircle className="w-3.5 h-3.5 text-amber-600" />
-                    <span>العربون، الكلف الإضافية، انتظار القطع ومتغيرات مخصصة (اختياري):</span>
-                  </span>
-                </div>
+              {/* Payment & Automatic Remaining Balance Calculation (New Order) / Extended Edit Fields (Edit Order) */}
+              {(() => {
+                const activeCurr = formCurrency || currencyName || 'دينار';
+                const estimatedNum = formEstimatedCost === '' ? 0 : Math.max(0, Number(formEstimatedCost) || 0);
+                const extraNum = isEditing ? (formExtraCost === '' ? 0 : Math.max(0, Number(formExtraCost) || 0)) : 0;
+                const totalNum = Number((estimatedNum + extraNum).toFixed(2));
+                const advanceNum = formAdvancePayment === '' ? 0 : Math.max(0, Number(formAdvancePayment) || 0);
+                const remainingNum = Number(Math.max(0, totalNum - advanceNum).toFixed(2));
+                const isOverpaid = totalNum > 0 && advanceNum > totalNum;
+                const isFullyPaid = totalNum > 0 && advanceNum >= totalNum;
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-bold text-gray-700">الدفعة المقدمة (العربون):</label>
-                    <input
-                      type="number"
-                      min={0}
-                      step="0.5"
-                      placeholder="0"
-                      value={formAdvancePayment}
-                      onChange={(e) => setFormAdvancePayment(e.target.value === '' ? '' : Number(e.target.value))}
-                      className="w-full bg-white border border-gray-200 rounded-xl py-2 px-3 text-xs font-mono font-bold text-teal-800"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-bold text-amber-900">كلف إضافية:</label>
-                    <input
-                      type="number"
-                      min={0}
-                      step="0.5"
-                      placeholder="0"
-                      value={formExtraCost}
-                      onChange={(e) => setFormExtraCost(e.target.value === '' ? '' : Number(e.target.value))}
-                      className="w-full bg-white border border-amber-300 rounded-xl py-2 px-3 text-xs font-mono font-bold text-amber-900"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-bold text-gray-700">سبب الكلفة الإضافية:</label>
-                    <input
-                      type="text"
-                      placeholder="مثال: قطعة إضافية..."
-                      value={formExtraCostReason}
-                      onChange={(e) => setFormExtraCostReason(e.target.value)}
-                      className="w-full bg-white border border-gray-200 rounded-xl py-2 px-3 text-xs font-sans"
-                    />
-                  </div>
-                </div>
+                if (!isEditing) {
+                  return (
+                    <div className="bg-teal-50/60 border border-teal-200/80 rounded-2xl p-3.5 space-y-3">
+                      <div className="flex items-center justify-between border-b border-teal-200/60 pb-2">
+                        <span className="font-sans font-extrabold text-xs text-teal-950 flex items-center gap-1.5">
+                          <CreditCard className="w-3.5 h-3.5 text-teal-600" />
+                          <span>الدفعة واحتساب الباقي:</span>
+                        </span>
+                        {isFullyPaid && (
+                          <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-lg">
+                            {isOverpaid ? 'الدفعة تتجاوز التكلفة' : 'مدفوع بالكامل'}
+                          </span>
+                        )}
+                      </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <div className="sm:col-span-2 space-y-1">
-                    <label className="text-[11px] font-bold text-sky-900 flex items-center gap-1">
-                      <Package className="w-3 h-3 text-sky-600" />
-                      <span>انتظار القطع (إن وجد):</span>
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="مثال: بانتظار شاشة أصلية..."
-                      value={formWaitingPartsDetails}
-                      onChange={(e) => setFormWaitingPartsDetails(e.target.value)}
-                      className="w-full bg-white border border-sky-200 rounded-xl py-2 px-3 text-xs font-sans"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-bold text-sky-900">تاريخ وصول القطعة:</label>
-                    <input
-                      type="date"
-                      value={formWaitingPartsExpectedDate}
-                      onChange={(e) => setFormWaitingPartsExpectedDate(e.target.value)}
-                      className="w-full bg-white border border-sky-200 rounded-xl py-2 px-2.5 text-xs font-mono"
-                    />
-                  </div>
-                </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <label className="block text-[11px] font-bold text-gray-700">
+                            الدفعة المقدمة ({activeCurr}):
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            placeholder="0"
+                            value={formAdvancePayment}
+                            onChange={(e) => setFormAdvancePayment(e.target.value === '' ? '' : Math.max(0, Number(e.target.value) || 0))}
+                            className="w-full bg-white border border-teal-200 rounded-xl py-2.5 px-3 text-sm font-mono font-bold text-teal-900 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                          />
+                        </div>
 
-                <div className="space-y-1.5 pt-1 border-t border-amber-200/40">
-                  <label className="text-[11px] font-bold text-violet-900 flex items-center gap-1">
-                    <Tag className="w-3 h-3 text-violet-600" />
-                    <span>إضافة متغير مخصص للرسالة والسجل:</span>
-                  </label>
-                  {formCustomVariables.map((cv, idx) => (
-                    <div key={`${cv.key}-${idx}`} className="flex items-center gap-2 bg-white px-2.5 py-1.5 rounded-xl border border-violet-200 text-xs">
-                      <span className="font-bold text-violet-900">{cv.label}:</span>
-                      <span className="flex-1 text-gray-800">{cv.value}</span>
-                      <button
-                        type="button"
-                        onClick={() => setFormCustomVariables(prev => prev.filter((_, i) => i !== idx))}
-                        className="text-rose-500 hover:bg-rose-50 p-1 rounded-lg cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
+                        <div className="space-y-1">
+                          <label className="block text-[11px] font-bold text-gray-700">
+                            الباقي للدفع ({activeCurr}):
+                          </label>
+                          <div
+                            className={`w-full rounded-xl py-2.5 px-3 text-sm font-mono font-extrabold border flex items-center justify-between ${
+                              remainingNum === 0 && totalNum > 0
+                                ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                                : 'bg-white border-teal-200 text-gray-900'
+                            }`}
+                          >
+                            <span>{remainingNum}</span>
+                            <span className="text-[11px] font-sans font-bold text-teal-700">{activeCurr}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2 pt-1 text-center">
+                        <div className="bg-white/90 border border-teal-100 rounded-xl py-1.5 px-2">
+                          <div className="text-[10px] text-gray-500 font-bold">التكلفة</div>
+                          <div className="text-xs font-mono font-extrabold text-gray-800">
+                            {totalNum} <span className="text-[10px] font-sans font-normal">{activeCurr}</span>
+                          </div>
+                        </div>
+                        <div className="bg-white/90 border border-teal-100 rounded-xl py-1.5 px-2">
+                          <div className="text-[10px] text-teal-700 font-bold">الدفعة</div>
+                          <div className="text-xs font-mono font-extrabold text-teal-800">
+                            {advanceNum} <span className="text-[10px] font-sans font-normal">{activeCurr}</span>
+                          </div>
+                        </div>
+                        <div className="bg-teal-600 text-white rounded-xl py-1.5 px-2">
+                          <div className="text-[10px] text-teal-100 font-bold">الباقي</div>
+                          <div className="text-xs font-mono font-extrabold">
+                            {remainingNum} <span className="text-[10px] font-sans font-normal">{activeCurr}</span>
+                          </div>
+                        </div>
+                      </div>
                     </div>
-                  ))}
-                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
-                    <input
-                      type="text"
-                      placeholder="اسم المتغير"
-                      value={newFormVarLabel}
-                      onChange={(e) => setNewFormVarLabel(e.target.value)}
-                      className="sm:col-span-4 bg-white border border-violet-200 rounded-xl py-1.5 px-2.5 text-xs"
-                    />
-                    <input
-                      type="text"
-                      placeholder="القيمة"
-                      value={newFormVarValue}
-                      onChange={(e) => setNewFormVarValue(e.target.value)}
-                      className="sm:col-span-5 bg-white border border-violet-200 rounded-xl py-1.5 px-2.5 text-xs"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!newFormVarLabel.trim() || !newFormVarValue.trim()) return;
-                        setFormCustomVariables(prev => [
-                          ...prev,
-                          { key: `var_${Date.now().toString(36).slice(-4)}`, label: newFormVarLabel.trim(), value: newFormVarValue.trim() }
-                        ]);
-                        setNewFormVarLabel('');
-                        setNewFormVarValue('');
-                      }}
-                      disabled={!newFormVarLabel.trim() || !newFormVarValue.trim()}
-                      className="sm:col-span-3 bg-violet-600 hover:bg-violet-700 disabled:opacity-40 text-white font-bold text-xs py-1.5 px-2.5 rounded-xl cursor-pointer"
-                    >
-                      + إضافة متغير
-                    </button>
+                  );
+                }
+
+                return (
+                  <div className="bg-amber-50/50 border border-amber-200/70 rounded-2xl p-3.5 space-y-3">
+                    <div className="flex items-center justify-between border-b border-amber-200/50 pb-1.5">
+                      <span className="font-sans font-extrabold text-xs text-amber-950 flex items-center gap-1.5">
+                        <PlusCircle className="w-3.5 h-3.5 text-amber-600" />
+                        <span>العربون، الكلف الإضافية، انتظار القطع ومتغيرات مخصصة (اختياري):</span>
+                      </span>
+                      <span className="text-[11px] font-bold bg-teal-600 text-white px-2 py-0.5 rounded-lg font-mono">
+                        الباقي: {remainingNum} {activeCurr}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-bold text-gray-700">الدفعة المقدمة (العربون):</label>
+                        <input
+                          type="number"
+                          min={0}
+                          step="any"
+                          placeholder="0"
+                          value={formAdvancePayment}
+                          onChange={(e) => setFormAdvancePayment(e.target.value === '' ? '' : Math.max(0, Number(e.target.value) || 0))}
+                          className="w-full bg-white border border-gray-200 rounded-xl py-2 px-3 text-xs font-mono font-bold text-teal-800"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-bold text-amber-900">كلف إضافية:</label>
+                        <input
+                          type="number"
+                          min={0}
+                          step="any"
+                          placeholder="0"
+                          value={formExtraCost}
+                          onChange={(e) => setFormExtraCost(e.target.value === '' ? '' : Math.max(0, Number(e.target.value) || 0))}
+                          className="w-full bg-white border border-amber-300 rounded-xl py-2 px-3 text-xs font-mono font-bold text-amber-900"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-bold text-gray-700">سبب الكلفة الإضافية:</label>
+                        <input
+                          type="text"
+                          placeholder="مثال: قطعة إضافية..."
+                          value={formExtraCostReason}
+                          onChange={(e) => setFormExtraCostReason(e.target.value)}
+                          className="w-full bg-white border border-gray-200 rounded-xl py-2 px-3 text-xs font-sans"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div className="sm:col-span-2 space-y-1">
+                        <label className="text-[11px] font-bold text-sky-900 flex items-center gap-1">
+                          <Package className="w-3 h-3 text-sky-600" />
+                          <span>انتظار القطع (إن وجد):</span>
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="مثال: بانتظار شاشة أصلية..."
+                          value={formWaitingPartsDetails}
+                          onChange={(e) => setFormWaitingPartsDetails(e.target.value)}
+                          className="w-full bg-white border border-sky-200 rounded-xl py-2 px-3 text-xs font-sans"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-bold text-sky-900">تاريخ وصول القطعة:</label>
+                        <input
+                          type="date"
+                          value={formWaitingPartsExpectedDate}
+                          onChange={(e) => setFormWaitingPartsExpectedDate(e.target.value)}
+                          className="w-full bg-white border border-sky-200 rounded-xl py-2 px-2.5 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 pt-1 border-t border-amber-200/40">
+                      <label className="text-[11px] font-bold text-violet-900 flex items-center gap-1">
+                        <Tag className="w-3 h-3 text-violet-600" />
+                        <span>إضافة متغير مخصص للرسالة والسجل:</span>
+                      </label>
+                      {formCustomVariables.map((cv, idx) => (
+                        <div key={`${cv.key}-${idx}`} className="flex items-center gap-2 bg-white px-2.5 py-1.5 rounded-xl border border-violet-200 text-xs">
+                          <span className="font-bold text-violet-900">{cv.label}:</span>
+                          <span className="flex-1 text-gray-800">{cv.value}</span>
+                          <button
+                            type="button"
+                            onClick={() => setFormCustomVariables(prev => prev.filter((_, i) => i !== idx))}
+                            className="text-rose-500 hover:bg-rose-50 p-1 rounded-lg cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
+                        <input
+                          type="text"
+                          placeholder="اسم المتغير"
+                          value={newFormVarLabel}
+                          onChange={(e) => setNewFormVarLabel(e.target.value)}
+                          className="sm:col-span-4 bg-white border border-violet-200 rounded-xl py-1.5 px-2.5 text-xs"
+                        />
+                        <input
+                          type="text"
+                          placeholder="القيمة"
+                          value={newFormVarValue}
+                          onChange={(e) => setNewFormVarValue(e.target.value)}
+                          className="sm:col-span-5 bg-white border border-violet-200 rounded-xl py-1.5 px-2.5 text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!newFormVarLabel.trim() || !newFormVarValue.trim()) return;
+                            setFormCustomVariables(prev => [
+                              ...prev,
+                              { key: `var_${Date.now().toString(36).slice(-4)}`, label: newFormVarLabel.trim(), value: newFormVarValue.trim() }
+                            ]);
+                            setNewFormVarLabel('');
+                            setNewFormVarValue('');
+                          }}
+                          disabled={!newFormVarLabel.trim() || !newFormVarValue.trim()}
+                          className="sm:col-span-3 bg-violet-600 hover:bg-violet-700 disabled:opacity-40 text-white font-bold text-xs py-1.5 px-2.5 rounded-xl cursor-pointer"
+                        >
+                          + إضافة متغير
+                        </button>
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </div>
+                );
+              })()}
 
               {/* Technician and store notes */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

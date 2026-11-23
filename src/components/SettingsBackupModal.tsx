@@ -483,7 +483,6 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = ({ onClos
               )}
               <input
                 type="file"
-                accept=".xlsx,.xls,.json"
                 className="hidden"
                 ref={fileInputRef}
                 onChange={handleImportFile}

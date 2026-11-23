@@ -549,12 +549,108 @@ export function normalizePrintPageStyle(rawStyle: string): {
   };
 }
 
+function buildStandalonePrintHtml(
+  contentHtml: string,
+  pageStyle: string,
+  title: string = 'طباعة المستند'
+): string {
+  return `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${title}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Almarai:wght@400;700;800&family=Amiri:wght@400;700&family=Cairo:wght@400;600;700;800;900&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Tajawal:wght@400;500;700;800;900&display=swap" rel="stylesheet" crossorigin="anonymous" />
+  <style>
+    html, body { margin: 0; padding: 0; background: #fff; color: #000; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    ${pageStyle}
+  </style>
+</head>
+<body>${contentHtml}</body>
+</html>`;
+}
+
+function tryNativeAndroidPrint(fullHtml: string): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as any;
+  const bridge = w.AndroidPrintBridge || w.AndroidBridge || null;
+  if (!bridge) return false;
+  try {
+    if (typeof bridge.printHtml === 'function') {
+      bridge.printHtml(fullHtml);
+      return true;
+    }
+    if (typeof bridge.print === 'function') {
+      bridge.print(fullHtml);
+      return true;
+    }
+  } catch (err) {
+    console.warn('Native Android print bridge failed, falling back to browser print:', err);
+  }
+  return false;
+}
+
+function tryHiddenIframePrint(contentHtml: string, pageStyle: string, onComplete?: () => void): boolean {
+  try {
+    const existing = document.getElementById('app-hidden-print-frame');
+    if (existing && existing.parentNode) {
+      existing.parentNode.removeChild(existing);
+    }
+
+    const iframe = document.createElement('iframe');
+    iframe.id = 'app-hidden-print-frame';
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '1px';
+    iframe.style.height = '1px';
+    iframe.style.border = '0';
+    iframe.style.opacity = '0';
+    iframe.style.pointerEvents = 'none';
+    document.body.appendChild(iframe);
+
+    const doc = iframe.contentWindow?.document;
+    if (!doc || !iframe.contentWindow) {
+      iframe.remove();
+      return false;
+    }
+
+    const fullDoc = buildStandalonePrintHtml(contentHtml, pageStyle, 'طباعة المستند');
+    doc.open();
+    doc.write(fullDoc);
+    doc.close();
+
+    iframe.contentWindow.focus();
+    iframe.contentWindow.print();
+
+    setTimeout(() => {
+      try {
+        iframe.remove();
+      } catch {}
+      if (onComplete) onComplete();
+    }, 3000);
+    return true;
+  } catch (err) {
+    console.warn('Hidden same-interface iframe print fallback failed:', err);
+    return false;
+  }
+}
+
 export function printPureContent(
   contentHtml: string,
   pageStyle: string,
   onComplete?: () => void
 ): PrintDispatchResult {
   const inIframe = isEmbeddedIframe();
+
+  // 0. If running inside native Android WebView with a print bridge, dispatch directly from the same interface
+  const standaloneHtml = buildStandalonePrintHtml(contentHtml, pageStyle, 'طباعة المستند');
+  if (tryNativeAndroidPrint(standaloneHtml)) {
+    if (onComplete) onComplete();
+    return { triggered: true, synchronous: true, inIframe };
+  }
 
   try {
     // Clear any leftover cleanup handler/timer from a previous print call
@@ -674,9 +770,9 @@ export function printPureContent(
         activeCleanupTimer = setTimeout(cleanup, 15000);
         return true;
       } catch (e) {
-        console.warn('Direct window.print() failed:', e);
+        console.warn('Direct window.print() failed, trying same-interface hidden frame:', e);
         cleanup();
-        return false;
+        return tryHiddenIframePrint(contentHtml, pageStyle, onComplete);
       }
     };
 
@@ -711,6 +807,9 @@ export function printPureContent(
     return { triggered: true, synchronous: false, inIframe };
   } catch (err) {
     console.error('printPureContent error:', err);
+    if (tryHiddenIframePrint(contentHtml, pageStyle, onComplete)) {
+      return { triggered: true, synchronous: true, inIframe };
+    }
     try {
       window.print();
       return { triggered: true, synchronous: true, inIframe };
@@ -722,9 +821,14 @@ export function printPureContent(
 }
 
 /**
- * Parses full HTML documents and prints them via printPureContent on the main window.
+ * Parses full HTML documents and prints them via printPureContent on the same interface.
  */
 export function printHtmlViaIframe(fullHtml: string, onComplete?: () => void): PrintDispatchResult {
+  if (tryNativeAndroidPrint(fullHtml)) {
+    if (onComplete) onComplete();
+    return { triggered: true, synchronous: true, inIframe: isEmbeddedIframe() };
+  }
+
   try {
     const parser = new DOMParser();
     const doc = parser.parseFromString(fullHtml, 'text/html');

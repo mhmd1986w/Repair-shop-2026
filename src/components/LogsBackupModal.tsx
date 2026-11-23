@@ -529,7 +529,6 @@ export const LogsBackupModal: React.FC<LogsBackupModalProps> = ({ onClose }) => 
               )}
               <input
                 type="file"
-                accept=".xlsx,.xls,.json"
                 className="hidden"
                 ref={fileInputRef}
                 onChange={handleImportFile}

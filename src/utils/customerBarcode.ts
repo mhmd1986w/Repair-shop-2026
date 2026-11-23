@@ -1001,17 +1001,15 @@ export function resolveScannedOrderFromRecords(
   }
 
   // Also check if any existing order.id appears verbatim inside the scanned payload (supports any custom ID format)
-  if (parsed.isStructured) {
-    const upperPayload = normalizedRaw.toUpperCase();
-    const containedOrders = realOrders.filter((o) => {
-      const id = (o.id || '').trim().toUpperCase();
-      if (id.length < 4) return false;
-      const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      return new RegExp(`(?:^|[^A-Z0-9])${escaped}(?:$|[^A-Z0-9])`).test(upperPayload);
-    });
-    if (containedOrders.length > 0) {
-      return pickPreferredOrder(containedOrders);
-    }
+  const upperPayload = normalizedRaw.toUpperCase();
+  const containedOrders = realOrders.filter((o) => {
+    const id = (o.id || '').trim().toUpperCase();
+    if (id.length < 4) return false;
+    const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?:^|[^A-Z0-9])${escaped}(?:$|[^A-Z0-9])`).test(upperPayload);
+  });
+  if (containedOrders.length > 0) {
+    return pickPreferredOrder(containedOrders);
   }
 
   // 3. Structured 5-field Order QR or Customer Profile QR matching against order records
@@ -1213,9 +1211,37 @@ export function resolveScannedOrderFromRecords(
   return null;
 }
 
+function isLikelyCustomerCodeOrPhone(value: string): boolean {
+  const upper = (value || '').trim().toUpperCase();
+  if (!upper) return true;
+  if (/^CUS[A-Z0-9\-]*$/.test(upper)) return true;
+  if (/^\+?\d{6,}$/.test(upper.replace(/[\s-]/g, ''))) return true;
+  return false;
+}
+
+/**
+ * Returns true if the input looks like a scanned QR payload or tracking URL
+ * (as opposed to normal manual search typing like a customer name or phone).
+ */
+export function isScannedQrOrUrlPayload(raw: string): boolean {
+  const text = normalizeArabicDigitsAndBidi(raw);
+  if (!text) return false;
+  if (/[\r\n]/.test(text)) return true;
+  if (/^https?:\/\//i.test(text) || /[?&](?:track|order|id|code)=/i.test(text)) return true;
+  if (
+    /(?:اسم العميل|اسم الزبون|رقم الموبايل|رقم الهاتف|العطل|تاريخ الاستلام|التكلفة|رقم الطلب|باركود الطلب|كود الزبون|ملف الزبون|Order\s*ID|Customer\s*Code)\s*[:：]/i.test(
+      text
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Resolves any scanned QR/barcode payload strictly to an orderId string (nothing else).
- * Returns null if the scanned QR payload is structured customer/order text with no matching order record.
+ * Always returns the matched MaintenanceOrder.id from records when found; never leaks
+ * customer barcodes, phone numbers, names, serial numbers, or raw QR fields.
  */
 export function resolveScannedOrderId(
   rawCode: string,
@@ -1225,33 +1251,48 @@ export function resolveScannedOrderId(
   const normalizedRaw = normalizeArabicDigitsAndBidi(rawCode);
   if (!normalizedRaw) return null;
 
-  // 1. Always prefer resolving to an actual order record in the system
+  // 1. Always resolve directly against actual order records in the system first
   const matchedOrder = resolveScannedOrderFromRecords(normalizedRaw, orders, customers);
   if (matchedOrder?.id) {
     return matchedOrder.id;
   }
 
-  // 2. If not in local records, allow explicit order IDs from QR/URL/barcode
+  // 2. If not in local records, ONLY allow an explicit orderId (never customer code, phone, name, or serial)
   const parsed = parseOrderCustomerQrPayload(normalizedRaw);
-  if (parsed.explicitOrderId) return parsed.explicitOrderId;
-  if (parsed.embeddedOrderIds.length > 0) return parsed.embeddedOrderIds[0];
+  if (parsed.explicitOrderId && !isLikelyCustomerCodeOrPhone(parsed.explicitOrderId)) {
+    return parsed.explicitOrderId;
+  }
+  const explicitEmbedded = parsed.embeddedOrderIds.find((id) => !isLikelyCustomerCodeOrPhone(id));
+  if (explicitEmbedded) {
+    return explicitEmbedded;
+  }
 
   const urlOrder = extractUrlOrderParam(normalizedRaw);
-  if (urlOrder) return urlOrder;
+  if (urlOrder && !isLikelyCustomerCodeOrPhone(urlOrder)) {
+    return urlOrder;
+  }
 
-  // For structured multi-line Arabic QR codes with no matching record, do not leak raw text or phone
+  // For structured multi-line Arabic QR codes with no matching record, do not leak any other variable
   if (parsed.isStructured) {
     return null;
   }
 
-  // Plain single-line barcode / order ID typed or scanned directly
-  const cleaned = extractScannedBarcodeId(normalizedRaw);
-  if (!cleaned) return null;
-  // Avoid returning pure phone numbers if we couldn't resolve them to any orderId
-  if (/^\+?\d{7,}$/.test(cleaned) && (orders || []).length > 0) {
+  // Only accept a plain single-line token if it strictly matches an order ID pattern (e.g. TEC2611172049)
+  // and is NOT a customer barcode (CUS...), phone number, customer name, or arbitrary text.
+  const singleToken = normalizedRaw.replace(/[\r\n]/g, '').trim().toUpperCase();
+  if (!singleToken || isLikelyCustomerCodeOrPhone(singleToken)) {
     return null;
   }
-  return cleaned;
+  const realOrders = (orders || []).filter((o) => o && !isContactOrder(o));
+  if (realOrders.length > 0) {
+    // When order records exist, only accept a barcode that strictly resembles an order ID format
+    if (/^[A-Z]{2,6}\d{6,}(?:-\d+)?$/.test(singleToken)) {
+      return singleToken;
+    }
+    return null;
+  }
+
+  return /^[A-Z0-9][A-Z0-9\-_]{3,}$/.test(singleToken) ? singleToken : null;
 }
 
 

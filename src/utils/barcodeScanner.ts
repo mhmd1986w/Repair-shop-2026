@@ -1,5 +1,4 @@
 import * as ZXingRaw from 'html5-qrcode/third_party/zxing-js.umd';
-import { extractScannedBarcodeId } from './barcode';
 
 const ZXing: any =
   (ZXingRaw as any)?.BarcodeFormat
@@ -232,14 +231,7 @@ function createHighContrastCanvas(source: HTMLCanvasElement): HTMLCanvasElement 
 
 function normalizeDecodedResult(raw: string): string | null {
   if (!raw || !raw.trim()) return null;
-  const trimmed = raw.trim();
-  if (
-    /[\r\n]/.test(trimmed) ||
-    /(?:اسم العميل|الاسم|رقم الموبايل|رقم الهاتف|الهاتف|العطل|تاريخ الاستلام|التكلفة|ملف الزبون)\s*[:：\-]/i.test(trimmed)
-  ) {
-    return trimmed;
-  }
-  return extractScannedBarcodeId(trimmed) || trimmed;
+  return raw.trim();
 }
 
 export interface DecodeCanvasOptions {

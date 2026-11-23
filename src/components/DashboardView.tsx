@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { getWhatsAppLink } from '../lib/notifications';
 import { checkMicrophonePermission, requestMicrophonePermission } from '../utils/microphonePermissions';
+import { isScannedQrOrUrlPayload, resolveScannedOrderId } from '../utils/customerBarcode';
 
 interface DashboardViewProps {
   orders: MaintenanceOrder[];
@@ -321,7 +322,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               type="text"
               placeholder="أدخل رقم طلب الصيانة (مثال: TECHNO-1001)، أو اسم العميل، أو الهاتف..."
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (isScannedQrOrUrlPayload(val)) {
+                  const resolvedId = resolveScannedOrderId(val, orders);
+                  if (resolvedId) {
+                    setSearchTerm(resolvedId);
+                    return;
+                  }
+                }
+                setSearchTerm(val);
+              }}
+              onPaste={(e) => {
+                const pasted = e.clipboardData?.getData('text') || '';
+                if (isScannedQrOrUrlPayload(pasted)) {
+                  const resolvedId = resolveScannedOrderId(pasted, orders);
+                  if (resolvedId) {
+                    e.preventDefault();
+                    setSearchTerm(resolvedId);
+                  }
+                }
+              }}
               className="w-full bg-gray-50 text-gray-800 font-sans text-right border border-gray-200 rounded-2xl px-5 py-4 pr-12 pl-14 text-sm sm:text-base focus:outline-none focus:ring-2 focus:ring-teal-500 focus:bg-white transition-all placeholder:text-gray-400"
             />
             <Search className="absolute right-4 top-1/2 -translate-y-1/2 text-gray-400 w-5 h-5" />

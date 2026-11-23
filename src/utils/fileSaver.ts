@@ -1,4 +1,9 @@
 import * as XLSX from 'xlsx';
+import {
+  getAndroidStorageBridge,
+  getGrantedDirectoryHandle,
+  writeBlobToGrantedDirectory,
+} from './storagePermissions';
 
 export interface SaveFileOptions {
   blob: Blob;
@@ -9,12 +14,13 @@ export interface SaveFileOptions {
 
 export interface SaveFileResult {
   success: boolean;
-  method?: 'picker' | 'download' | 'dataurl' | 'share';
+  method?: 'picker' | 'directory' | 'android_bridge' | 'download' | 'dataurl' | 'share';
   url?: string;
   dataUrl?: string;
   textContent?: string;
   fileName: string;
   fileSizeFormatted?: string;
+  directoryName?: string;
   error?: string;
   userCancelled?: boolean;
 }
@@ -47,7 +53,7 @@ export function formatBytes(bytes: number, decimals: number = 2): string {
  */
 export function textToDataUrl(text: string, mimeType: string): string | undefined {
   try {
-    if (text.length > 4 * 1024 * 1024) return undefined;
+    if (text.length > 8 * 1024 * 1024) return undefined;
     const bytes = new TextEncoder().encode(text);
     return uint8ArrayToDataUrl(bytes, mimeType);
   } catch (err) {
@@ -61,7 +67,7 @@ export function textToDataUrl(text: string, mimeType: string): string | undefine
  */
 export function uint8ArrayToDataUrl(bytes: Uint8Array, mimeType: string): string | undefined {
   try {
-    if (bytes.byteLength > 6 * 1024 * 1024) return undefined;
+    if (bytes.byteLength > 10 * 1024 * 1024) return undefined;
     const chunkSize = 0x8000;
     const parts: string[] = [];
     for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -144,9 +150,33 @@ export function triggerAnchorDownloadSync(href: string, fileName: string): boole
 }
 
 /**
+ * Attempt saving directly through a native Android WebView bridge if present.
+ */
+function tryNativeAndroidFileSave(
+  fileName: string,
+  mimeType: string,
+  dataUrl?: string
+): boolean {
+  const bridge = getAndroidStorageBridge();
+  if (!bridge || !dataUrl) return false;
+  const saveFn = bridge.saveFile || bridge.saveBase64File;
+  if (typeof saveFn !== 'function') return false;
+  try {
+    const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+    const res = saveFn(fileName, mimeType, base64);
+    return res !== false;
+  } catch (err) {
+    console.warn('Native Android saveFile bridge failed:', err);
+    return false;
+  }
+}
+
+/**
  * Synchronously saves and downloads a file directly from the current interface.
  * Does NOT await anything before calling `a.click()` so browser UserActivation
  * is preserved inside iframes, WebAPKs, Android Chrome, and desktop browsers.
+ * Also mirrors the write into the user's granted directory handle (if granted)
+ * or native Android bridge when available.
  */
 export function saveFileToDeviceSync(
   blob: Blob,
@@ -164,17 +194,26 @@ export function saveFileToDeviceSync(
     dataUrl = textToDataUrl(options.textContent, mimeType);
   }
 
+  // 1. If native Android WebView file-save bridge is available and we have base64 dataUrl
+  const savedViaBridge = tryNativeAndroidFileSave(fileName, mimeType, dataUrl);
+
+  // 2. If user already granted a live local directory handle, also mirror directly into it in background
+  const grantedDir = getGrantedDirectoryHandle();
+  if (grantedDir) {
+    writeBlobToGrantedDirectory(blob, fileName).catch(() => {});
+  }
+
   try {
     const url = URL.createObjectURL(blob);
 
-    // Keep object URL alive for 10 minutes so the user can re-download from the same UI
+    // Keep object URL alive for 15 minutes so the user can re-download from the same UI
     setTimeout(() => {
       try {
         URL.revokeObjectURL(url);
       } catch {}
-    }, 600000);
+    }, 900000);
 
-    const triggered = triggerAnchorDownloadSync(url, fileName);
+    const triggered = savedViaBridge ? true : triggerAnchorDownloadSync(url, fileName);
 
     if (!triggered && dataUrl) {
       triggerAnchorDownloadSync(dataUrl, fileName);
@@ -182,7 +221,16 @@ export function saveFileToDeviceSync(
 
     return {
       success: true,
-      method: triggered ? 'download' : dataUrl ? 'dataurl' : 'download',
+      method: savedViaBridge
+        ? 'android_bridge'
+        : grantedDir
+        ? 'directory'
+        : triggered
+        ? 'download'
+        : dataUrl
+        ? 'dataurl'
+        : 'download',
+      directoryName: grantedDir?.name,
       url,
       dataUrl,
       textContent: options?.textContent,
@@ -195,7 +243,7 @@ export function saveFileToDeviceSync(
       triggerAnchorDownloadSync(dataUrl, fileName);
       return {
         success: true,
-        method: 'dataurl',
+        method: savedViaBridge ? 'android_bridge' : 'dataurl',
         dataUrl,
         textContent: options?.textContent,
         fileName,
@@ -230,7 +278,22 @@ export function saveFileToDevice(
 }
 
 /**
- * Optional "Save As" picker when supported by the current context (top-level desktop Chrome/Edge).
+ * Save a Blob directly into the user's granted directory (if active) or request directory access first.
+ */
+export async function saveFileToGrantedDirectory(
+  blob: Blob,
+  fileName: string
+): Promise<{ saved: boolean; directoryName?: string; error?: string }> {
+  const res = await writeBlobToGrantedDirectory(blob, fileName);
+  return {
+    saved: res.written,
+    directoryName: res.directoryName,
+    error: res.error,
+  };
+}
+
+/**
+ * "Save As" picker when supported by the browser (unrestricted: excludeAcceptAllOption: false).
  */
 export async function saveFileWithPicker(
   blob: Blob,
@@ -239,12 +302,13 @@ export async function saveFileWithPicker(
 ): Promise<{ saved: boolean; cancelled?: boolean; error?: string }> {
   const anyWin = window as any;
   if (typeof anyWin.showSaveFilePicker !== 'function') {
-    return { saved: false, error: 'غير مدعوم في هذا المتصفح' };
+    return { saved: false, error: 'نافذة اختيار المجلد (Save As) غير متوفرة في هذا المتصفح، يمكنك استخدام زر التنزيل المباشر.' };
   }
   try {
     const ext = fileName.includes('.') ? '.' + fileName.split('.').pop() : '';
     const handle = await anyWin.showSaveFilePicker({
       suggestedName: fileName,
+      excludeAcceptAllOption: false,
       types: ext
         ? [
             {
@@ -262,7 +326,25 @@ export async function saveFileWithPicker(
     if (err?.name === 'AbortError') {
       return { saved: false, cancelled: true };
     }
-    return { saved: false, error: err?.message || 'تعذر فتح نافذة اختيار المجلد في هذا العرض' };
+    return { saved: false, error: err?.message || 'تعذر فتح نافذة اختيار المجلد، استخدم زر التنزيل المباشر.' };
+  }
+}
+
+/**
+ * Unrestricted file picker helper using File System Access API when supported.
+ */
+export async function openFileWithUnrestrictedPicker(): Promise<File | null> {
+  const anyWin = window as any;
+  if (typeof anyWin.showOpenFilePicker !== 'function') return null;
+  try {
+    const [handle] = await anyWin.showOpenFilePicker({
+      multiple: false,
+      excludeAcceptAllOption: false,
+    });
+    if (!handle) return null;
+    return await handle.getFile();
+  } catch {
+    return null;
   }
 }
 
@@ -321,5 +403,5 @@ export async function shareFile(
     }
   }
 
-  return { shared: false, reason: 'المشاركة غير متاحة داخل هذا الإطار، يمكنك التنزيل المباشر أو نسخ المحتوى أدناه' };
+  return { shared: false, reason: 'يمكنك استخدام زر التنزيل المباشر أو حفظ الملف في مجلد الجهاز من نفس الواجهة.' };
 }
