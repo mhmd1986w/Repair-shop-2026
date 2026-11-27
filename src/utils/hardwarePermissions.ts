@@ -24,6 +24,7 @@ export interface HardwarePermissionInfo {
   state: HardwarePermissionState;
   message: string;
   details?: string;
+  fallbackAction?: 'open_contacts_import';
 }
 
 export interface DiscoveredHardwareDevice {
@@ -43,13 +44,97 @@ interface NativeHardwareBridge {
   requestBluetoothPermission?: () => boolean | void;
   requestUsbPermission?: () => boolean | void;
   requestNotificationPermission?: () => boolean | void;
+  hasContactsPermission?: () => boolean;
   requestContactsPermission?: () => boolean | void;
+  pickContact?: () => string | void;
+  getContacts?: () => string | void;
+}
+
+let contactSelectorUnavailableInRuntime = false;
+
+function isAndroidWebViewRuntime(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /;\s*wv\)/i.test(ua) || (/Android/i.test(ua) && /Version\/\d+\.\d+/i.test(ua));
 }
 
 function getNativeHardwareBridge(): NativeHardwareBridge | null {
   if (typeof window === 'undefined') return null;
   const w = window as any;
-  return w.AndroidHardwareBridge || w.AndroidBridge || null;
+  return w.AndroidHardwareBridge || w.AndroidContactsBridge || w.AndroidBridge || null;
+}
+
+function hasNativeContactsBridge(bridge: NativeHardwareBridge | null): boolean {
+  return !!(
+    bridge &&
+    (typeof bridge.requestContactsPermission === 'function' ||
+      typeof bridge.hasContactsPermission === 'function' ||
+      typeof bridge.pickContact === 'function' ||
+      typeof bridge.getContacts === 'function')
+  );
+}
+
+function translateHardwareError(key: HardwarePermissionKey, err: any): string {
+  const name = String(err?.name || '');
+  const raw = String(err?.message || '').toLowerCase();
+
+  if (name === 'AbortError' || raw.includes('user cancelled') || raw.includes('no device selected') || raw.includes('no port selected')) {
+    if (key === 'bluetooth') return 'تم إلغاء نافذة اختيار جهاز البلوتوث.';
+    if (key === 'usb') return 'تم إلغاء نافذة اختيار جهاز USB.';
+    if (key === 'serial') return 'تم إلغاء اختيار المنفذ التسلسلي.';
+    if (key === 'contacts') return 'تم إلغاء اختيار جهات الاتصال.';
+    return 'تم إلغاء الطلب.';
+  }
+
+  if (
+    name === 'SecurityError' ||
+    raw.includes('permissions policy') ||
+    raw.includes('disallowed') ||
+    raw.includes('globally disabled') ||
+    raw.includes('not supported') ||
+    raw.includes('no chooser')
+  ) {
+    if (key === 'bluetooth') {
+      return 'بيئة التشغيل الحالية لا تدعم نافذة اختيار Web Bluetooth مباشرة. يمكنك تشغيل البلوتوث من النظام أو إضافة الطابعة يدوياً.';
+    }
+    if (key === 'usb') {
+      return 'بيئة التشغيل الحالية لا تدعم نافذة اختيار WebUSB مباشرة. يمكنك الطباعة عبر طابعة النظام الافتراضية من نفس الواجهة.';
+    }
+    if (key === 'serial') {
+      return 'المنافذ التسلسلية (COM/Serial) متاحة فقط عبر متصفح Chrome أو Edge على الحاسوب.';
+    }
+    if (key === 'camera') {
+      return 'تعذر فتح الكاميرا بسبب إعدادات الصلاحيات. اسمح بصلاحية الكاميرا من إعدادات التطبيق أو المتصفح.';
+    }
+    if (key === 'notifications') {
+      return 'تعذر تفعيل الإشعارات في بيئة العرض الحالية. فعّلها من إعدادات النظام للتطبيق.';
+    }
+  }
+
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    if (key === 'camera') return 'تم رفض صلاحية الكاميرا. اسمح بها من إعدادات التطبيق أو المتصفح.';
+    if (key === 'microphone') return 'تم رفض صلاحية المايكروفون. اسمح بها من إعدادات التطبيق أو المتصفح.';
+    if (key === 'notifications') return 'تم رفض صلاحية الإشعارات. يمكنك تفعيلها من إعدادات التطبيق.';
+    return 'لم يتم منح الصلاحية المطلوبة من النظام.';
+  }
+
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    if (key === 'camera') return 'لم يتم العثور على كاميرا متاحة في هذا الجهاز.';
+    if (key === 'bluetooth') return 'لم يتم العثور على جهاز بلوتوث أو تم إلغاء الاختيار. تأكد من تشغيل البلوتوث.';
+    if (key === 'usb') return 'لم يتم العثور على جهاز USB متصل أو تم إلغاء الاختيار.';
+    if (key === 'serial') return 'لم يتم العثور على منفذ تسلسلي متصل أو تم إلغاء الاختيار.';
+  }
+
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'العتاد مستخدم حالياً من قِبل تطبيق آخر. أغلقه وحاول مرة أخرى.';
+  }
+
+  if (key === 'bluetooth') return 'تعذر الوصول إلى بلوتوث الجهاز. تأكد من تشغيل البلوتوث ومنح الإذن.';
+  if (key === 'usb') return 'تعذر الوصول إلى منافذ USB. تأكد من توصيل الجهاز عبر الكابل.';
+  if (key === 'serial') return 'تعذر فتح المنفذ التسلسلي (COM).';
+  if (key === 'camera') return 'تعذر الوصول إلى الكاميرا. تأكد من تفعيل صلاحية الكاميرا.';
+  if (key === 'notifications') return 'تعذر تفعيل إشعارات النظام.';
+  return 'تعذر إتمام طلب الصلاحية في هذه البيئة.';
 }
 
 const BT_PRINTER_OPTIONAL_SERVICES = [
@@ -246,13 +331,47 @@ export async function checkSingleHardwarePermission(
     }
 
     case 'contacts': {
-      const supported = 'contacts' in navigator && 'ContactsManager' in window;
+      const bridge = getNativeHardwareBridge();
+      if (hasNativeContactsBridge(bridge)) {
+        let granted = false;
+        try {
+          if (typeof bridge?.hasContactsPermission === 'function') {
+            granted = Boolean(bridge.hasContactsPermission());
+          }
+        } catch {
+          granted = false;
+        }
+        return {
+          key,
+          state: granted ? 'granted' : 'prompt',
+          message: granted
+            ? 'صلاحية قراءة جهات الاتصال مفعّلة عبر التطبيق.'
+            : 'جاهز لطلب صلاحية جهات الاتصال مباشرة من التطبيق.',
+        };
+      }
+
+      if (isAndroidWebViewRuntime() || contactSelectorUnavailableInRuntime) {
+        return {
+          key,
+          state: 'prompt',
+          details: 'متاح عبر استيراد ملفات VCF / Excel',
+          message:
+            'تطبيق Android WebView لا يدعم نافذة اختيار جهات الاتصال المباشرة؛ يمكنك استيراد جهات الاتصال مباشرة عبر ملف VCF أو Excel من نفس الواجهة.',
+          fallbackAction: 'open_contacts_import',
+        };
+      }
+
+      const supported =
+        'contacts' in navigator &&
+        typeof (navigator as any).contacts?.select === 'function' &&
+        'ContactsManager' in window;
       return {
         key,
         state: supported ? 'prompt' : 'unsupported',
         message: supported
           ? 'جاهز لقراءة جهات اتصال الهاتف مباشرة (Contact Picker API).'
           : 'قراءة جهات اتصال الهاتف المباشرة مدعومة على Android Chrome (يمكنك الاستيراد عبر ملفات VCF/Excel دائماً).',
+        fallbackAction: supported ? undefined : 'open_contacts_import',
       };
     }
   }
@@ -324,11 +443,12 @@ export async function requestRealBluetoothPrinter(): Promise<{
       },
     };
   } catch (err: any) {
-    if (err?.name === 'NotFoundError' || err?.name === 'AbortError') {
-      return { cancelled: true, error: 'تم إلغاء نافذة اختيار جهاز البلوتوث.' };
-    }
+    const isCancelled =
+      err?.name === 'AbortError' ||
+      (err?.name === 'NotFoundError' && String(err?.message || '').toLowerCase().includes('cancel'));
     return {
-      error: err?.message || 'تعذر الوصول إلى بلوتوث الجهاز. تأكد من تشغيل البلوتوث في جهازك.',
+      cancelled: isCancelled,
+      error: translateHardwareError('bluetooth', err),
     };
   }
 }
@@ -373,11 +493,10 @@ export async function requestRealUsbPrinter(): Promise<{
       },
     };
   } catch (err: any) {
-    if (err?.name === 'NotFoundError' || err?.name === 'AbortError') {
-      return { cancelled: true, error: 'تم إلغاء نافذة اختيار جهاز USB.' };
-    }
+    const isCancelled = err?.name === 'AbortError' || err?.name === 'NotFoundError';
     return {
-      error: err?.message || 'تعذر الوصول إلى منافذ USB. تأكد من توصيل الجهاز ومنح الإذن.',
+      cancelled: isCancelled,
+      error: translateHardwareError('usb', err),
     };
   }
 }
@@ -410,11 +529,10 @@ export async function requestRealSerialPrinter(): Promise<{
       },
     };
   } catch (err: any) {
-    if (err?.name === 'NotFoundError' || err?.name === 'AbortError') {
-      return { cancelled: true, error: 'تم إلغاء اختيار المنفذ التسلسلي.' };
-    }
+    const isCancelled = err?.name === 'AbortError' || err?.name === 'NotFoundError';
     return {
-      error: err?.message || 'تعذر فتح المنفذ التسلسلي.',
+      cancelled: isCancelled,
+      error: translateHardwareError('serial', err),
     };
   }
 }
@@ -493,9 +611,7 @@ export async function requestHardwarePermission(
         return {
           key,
           state: denied ? 'denied' : 'prompt',
-          message: denied
-            ? 'تم رفض صلاحية الكاميرا. اسمح بها من إعدادات الموقع/المتصفح.'
-            : err?.message || 'تعذر الوصول إلى الكاميرا.',
+          message: translateHardwareError('camera', err),
         };
       }
     }
@@ -586,35 +702,114 @@ export async function requestHardwarePermission(
         return {
           key,
           state: 'denied',
-          message: err?.message || 'تعذر تفعيل إشعارات النظام.',
+          message: translateHardwareError('notifications', err),
         };
       }
     }
 
     case 'contacts': {
-      try {
-        bridge?.requestContactsPermission?.();
-      } catch {}
+      // 1. Prefer native Android bridge when provided by host app
+      if (hasNativeContactsBridge(bridge)) {
+        try {
+          bridge?.requestContactsPermission?.();
+          const grantedNow =
+            typeof bridge?.hasContactsPermission === 'function'
+              ? Boolean(bridge.hasContactsPermission())
+              : true;
+          return {
+            key,
+            state: grantedNow ? 'granted' : 'prompt',
+            message: grantedNow
+              ? 'تم تفعيل صلاحية الوصول لجهات الاتصال عبر التطبيق بنجاح.'
+              : 'تم إرسال طلب صلاحية جهات الاتصال إلى النظام.',
+          };
+        } catch {
+          return {
+            key,
+            state: 'prompt',
+            message: 'تعذر فتح صلاحية جهات الاتصال من التطبيق؛ يمكنك الاستيراد عبر ملفات VCF أو Excel مباشرة.',
+            fallbackAction: 'open_contacts_import',
+          };
+        }
+      }
+
+      // 2. Android WebView exposes navigator.contacts but lacks a Contact Picker UI delegate
+      // and rejects with "Unable to open a contact selector"
+      if (isAndroidWebViewRuntime() || contactSelectorUnavailableInRuntime) {
+        return {
+          key,
+          state: 'prompt',
+          details: 'متاح عبر استيراد ملفات VCF / Excel',
+          message:
+            'متصفح التطبيق الداخلي (Android WebView) لا يدعم نافذة اختيار جهات الاتصال المباشرة. يمكنك استيراد جميع جهات اتصالك مباشرة عبر ملف VCF أو Excel من الزر أدناه.',
+          fallbackAction: 'open_contacts_import',
+        };
+      }
+
       const contactsApi = (navigator as any).contacts;
       if (!contactsApi || typeof contactsApi.select !== 'function') {
         return {
           key,
           state: 'unsupported',
-          message: 'قراءة جهات الاتصال المباشرة متوفرة في Android Chrome (استيراد الملفات متاح بدون قيود).',
+          message: 'قراءة جهات الاتصال المباشرة غير مدعومة في هذا المتصفح؛ يمكنك استيراد جهات الاتصال عبر ملف VCF أو Excel مباشرة.',
+          fallbackAction: 'open_contacts_import',
         };
       }
+
       try {
-        const selected = await contactsApi.select(['name', 'tel'], { multiple: true });
+        let props: string[] = ['name', 'tel'];
+        if (typeof contactsApi.getProperties === 'function') {
+          try {
+            const available: string[] = await contactsApi.getProperties();
+            const filtered = props.filter(p => available.includes(p));
+            if (filtered.length > 0) props = filtered;
+          } catch {
+            // Use default props
+          }
+        }
+
+        const selected = await contactsApi.select(props, { multiple: true });
         return {
           key,
           state: 'granted',
           message: `تم الوصول الحقيقي لجهات الاتصال (${selected?.length || 0} جهة محددة).`,
         };
       } catch (err: any) {
+        const rawMsg = String(err?.message || '').toLowerCase();
+        const isSelectorUnavailable =
+          err?.name === 'InvalidStateError' ||
+          err?.name === 'SecurityError' ||
+          err?.name === 'NotSupportedError' ||
+          rawMsg.includes('unable to open a contact selector') ||
+          rawMsg.includes('contact selector') ||
+          rawMsg.includes('iframe') ||
+          rawMsg.includes('top-level');
+
+        if (isSelectorUnavailable) {
+          contactSelectorUnavailableInRuntime = true;
+          return {
+            key,
+            state: 'prompt',
+            details: 'متاح عبر استيراد ملفات VCF / Excel',
+            message:
+              'هذه البيئة لا تدعم فتح محدد جهات اتصال الهاتف مباشرة. يمكنك استيراد جهات الاتصال بسهولة عبر ملف VCF أو Excel من نفس الواجهة.',
+            fallbackAction: 'open_contacts_import',
+          };
+        }
+
+        if (err?.name === 'AbortError') {
+          return {
+            key,
+            state: 'prompt',
+            message: 'تم إلغاء اختيار جهات الاتصال.',
+          };
+        }
+
         return {
           key,
-          state: err?.name === 'AbortError' ? 'prompt' : 'denied',
-          message: err?.message || 'تم إلغاء الوصول لجهات الاتصال.',
+          state: 'prompt',
+          message: 'تعذر فتح قائمة جهات الاتصال في هذا الجهاز؛ يمكنك الاستيراد عبر ملف VCF أو Excel مباشرة.',
+          fallbackAction: 'open_contacts_import',
         };
       }
     }

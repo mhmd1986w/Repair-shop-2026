@@ -1,6 +1,7 @@
 import { CustomerProfile, DeviceStatus, MaintenanceOrder, isContactOrder } from '../types';
 import { extractScannedBarcodeId, formatCountryDateYmd, normalizeBarcodeValue } from './barcode';
 import { buildTrackingUrl } from './appDomain';
+import { isGarbledContactName, isUnclearContactName, repairGarbledContactName } from './vcfParser';
 
 export function normalizeCustomerPhone(phone?: string): string {
   if (!phone) return '';
@@ -133,8 +134,26 @@ export function reconcileCustomersAndOrders(
   const byId = new Map<string, CustomerProfile>();
   const byBarcode = new Map<string, CustomerProfile>();
   const byMatchKey = new Map<string, CustomerProfile>();
+  const byPhoneSuffix = new Map<string, CustomerProfile>();
 
-  // 1. Index existing CustomerProfile records safely
+  const indexCustomerPhone = (c: CustomerProfile) => {
+    const norm = normalizeCustomerPhone(c.phone);
+    if (!norm) return;
+    if (!byPhoneSuffix.has(norm)) byPhoneSuffix.set(norm, c);
+    if (norm.length >= 9) {
+      const s9 = norm.slice(-9);
+      if (!byPhoneSuffix.has(s9)) byPhoneSuffix.set(s9, c);
+    }
+    if (norm.length >= 8) {
+      const s8 = norm.slice(-8);
+      if (!byPhoneSuffix.has(s8)) byPhoneSuffix.set(s8, c);
+    }
+  };
+
+  const changedCustomersMap = new Map<string, CustomerProfile>();
+  const changedOrders: MaintenanceOrder[] = [];
+
+  // 1. Index existing CustomerProfile records safely (auto-repairing any garbled imported names)
   for (const raw of existingCustomers || []) {
     if (!raw || !raw.id) continue;
     let barcode = sanitizeCustomCustomerBarcode(raw.customerBarcode || '');
@@ -144,25 +163,31 @@ export function reconcileCustomersAndOrders(
     usedIds.add(raw.id);
     usedBarcodes.add(barcode);
 
+    const rawNameTrimmed = (raw.name || '').trim();
+    const repairedName = repairGarbledContactName(rawNameTrimmed);
+    const finalCustomerName = repairedName || (raw.phone || '').trim() || 'بدون اسم';
+    const nameWasRepaired = Boolean(repairedName && repairedName !== rawNameTrimmed);
+
     const normalized: CustomerProfile = {
       ...raw,
-      name: (raw.name || '').trim() || 'بدون اسم',
+      name: finalCustomerName,
       phone: (raw.phone || '').trim(),
       customerBarcode: barcode,
       createdAt: raw.createdAt || Date.now(),
-      updatedAt: raw.updatedAt || raw.createdAt || Date.now(),
+      updatedAt: nameWasRepaired ? Math.max(Date.now(), (raw.updatedAt || 0) + 1) : (raw.updatedAt || raw.createdAt || Date.now()),
     };
     customerList.push(normalized);
     byId.set(normalized.id, normalized);
     byBarcode.set(barcode, normalized);
+    indexCustomerPhone(normalized);
     const key = getCustomerMatchKey(normalized.name, normalized.phone);
     if (key && !byMatchKey.has(key)) {
       byMatchKey.set(key, normalized);
     }
+    if (nameWasRepaired || barcode !== (raw.customerBarcode || '').trim()) {
+      changedCustomersMap.set(normalized.id, normalized);
+    }
   }
-
-  const changedCustomersMap = new Map<string, CustomerProfile>();
-  const changedOrders: MaintenanceOrder[] = [];
 
   // 2. Find or create customer for every order (and legacy contact order)
   const findCustomerForOrder = (order: MaintenanceOrder): CustomerProfile | null => {
@@ -175,37 +200,45 @@ export function reconcileCustomersAndOrders(
         return byBarcode.get(code)!;
       }
     }
-    const key = getCustomerMatchKey(order.customerName, order.customerPhone);
+    const cleanOrderName = repairGarbledContactName(order.customerName);
+    const key = getCustomerMatchKey(cleanOrderName || order.customerName, order.customerPhone);
     if (key && byMatchKey.has(key)) {
       return byMatchKey.get(key)!;
     }
     if (order.customerPhone) {
-      const phoneMatch = customerList.find((c) => phonesMatch(c.phone, order.customerPhone));
-      if (phoneMatch) return phoneMatch;
+      const norm = normalizeCustomerPhone(order.customerPhone);
+      if (norm) {
+        const direct =
+          byPhoneSuffix.get(norm) ||
+          (norm.length >= 9 ? byPhoneSuffix.get(norm.slice(-9)) : undefined) ||
+          (norm.length >= 8 ? byPhoneSuffix.get(norm.slice(-8)) : undefined);
+        if (direct) return direct;
+      }
     }
     return null;
   };
 
   // Sort orders oldest-first for customer creation ordering so earliest name/date stays clean,
-  // while updating name/phone from latest real order if missing.
+  // while updating name/phone from latest real order if missing or garbled.
   const sortedOrdersForLinking = [...(orders || [])].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
 
   for (const order of sortedOrdersForLinking) {
     if (!order || (!order.customerName?.trim() && !order.customerPhone?.trim())) continue;
+    const cleanOrderName = repairGarbledContactName(order.customerName) || (order.customerName || '').trim();
     let customer = findCustomerForOrder(order);
     if (!customer) {
-      const newId = buildCustomerId(order.customerName || '', order.customerPhone || '', usedIds);
+      const newId = buildCustomerId(cleanOrderName, order.customerPhone || '', usedIds);
       usedIds.add(newId);
 
       let preferredCode = order.customerBarcode ? sanitizeCustomCustomerBarcode(order.customerBarcode) : '';
       if (!preferredCode || usedBarcodes.has(preferredCode)) {
-        preferredCode = generateUniqueCustomerBarcode(usedBarcodes, order.customerPhone || order.customerName || newId);
+        preferredCode = generateUniqueCustomerBarcode(usedBarcodes, order.customerPhone || cleanOrderName || newId);
       }
       usedBarcodes.add(preferredCode);
 
       customer = {
         id: newId,
-        name: (order.customerName || '').trim() || 'بدون اسم',
+        name: cleanOrderName || 'بدون اسم',
         phone: (order.customerPhone || '').trim(),
         customerBarcode: preferredCode,
         createdAt: order.createdAt || Date.now(),
@@ -214,18 +247,23 @@ export function reconcileCustomersAndOrders(
       customerList.push(customer);
       byId.set(customer.id, customer);
       byBarcode.set(customer.customerBarcode, customer);
+      indexCustomerPhone(customer);
       const key = getCustomerMatchKey(customer.name, customer.phone);
       if (key) byMatchKey.set(key, customer);
       changedCustomersMap.set(customer.id, customer);
     } else {
-      // Backfill phone or proper name if customer had placeholder
+      // Backfill phone or silently replace unclear/placeholder/garbled name when another record has a clear name
       let mutated = false;
       if ((!customer.phone || customer.phone === 'غير مسجل') && order.customerPhone?.trim()) {
-        customer = { ...customer, phone: order.customerPhone.trim(), updatedAt: Date.now() };
+        customer = { ...customer, phone: order.customerPhone.trim(), updatedAt: Math.max(Date.now(), (customer.updatedAt || 0) + 1) };
         mutated = true;
       }
-      if ((!customer.name || customer.name === 'بدون اسم') && order.customerName?.trim()) {
-        customer = { ...customer, name: order.customerName.trim(), updatedAt: Date.now() };
+      if (
+        isUnclearContactName(customer.name, customer.phone) &&
+        cleanOrderName &&
+        !isUnclearContactName(cleanOrderName, customer.phone || order.customerPhone)
+      ) {
+        customer = { ...customer, name: cleanOrderName, updatedAt: Math.max(Date.now(), (customer.updatedAt || 0) + 1) };
         mutated = true;
       }
       if (mutated) {
@@ -233,22 +271,51 @@ export function reconcileCustomersAndOrders(
         if (idx >= 0) customerList[idx] = customer;
         byId.set(customer.id, customer);
         byBarcode.set(customer.customerBarcode, customer);
+        indexCustomerPhone(customer);
         changedCustomersMap.set(customer.id, customer);
       }
     }
   }
 
-  // 3. Stamp customerId + customerBarcode on any order missing or out of sync
+  // 3. Stamp customerId + customerBarcode and silently repair garbled/unclear customerName on every order
   const updatedOrders = (orders || []).map((order) => {
     if (!order) return order;
     const customer = findCustomerForOrder(order);
-    if (!customer) return order;
+    const rawOrderName = (order.customerName || '').trim();
+    const decodedOrderName = repairGarbledContactName(rawOrderName);
+    let targetOrderName = decodedOrderName || rawOrderName;
 
-    if (order.customerId !== customer.id || order.customerBarcode !== customer.customerBarcode) {
+    // If order's name is still unclear/garbled/placeholder/phone-only while linked customer has a clear name, adopt it
+    if (
+      customer &&
+      customer.name &&
+      !isUnclearContactName(customer.name, customer.phone || order.customerPhone) &&
+      isUnclearContactName(targetOrderName, order.customerPhone || customer.phone)
+    ) {
+      targetOrderName = customer.name;
+    }
+
+    const nameNeedsRepair = Boolean(targetOrderName && targetOrderName !== rawOrderName);
+
+    const needsCustomerLink =
+      Boolean(customer) &&
+      (order.customerId !== customer!.id || order.customerBarcode !== customer!.customerBarcode);
+
+    if (needsCustomerLink || nameNeedsRepair) {
       const updated: MaintenanceOrder = {
         ...order,
-        customerId: customer.id,
-        customerBarcode: customer.customerBarcode,
+        ...(customer
+          ? {
+              customerId: customer.id,
+              customerBarcode: customer.customerBarcode,
+            }
+          : {}),
+        ...(nameNeedsRepair
+          ? {
+              customerName: targetOrderName,
+              updatedAt: Math.max(Date.now(), (order.updatedAt || order.createdAt || 0) + 1),
+            }
+          : {}),
       };
       changedOrders.push(updated);
       return updated;
@@ -581,7 +648,8 @@ export function buildCustomerQrPayload({
     .filter((o) => o && !isContactOrder(o))
     .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
-  const finalName = (customer?.name || name || realOrders[0]?.customerName || '').trim() || 'بدون اسم';
+  const finalName =
+    repairGarbledContactName(customer?.name || name || realOrders[0]?.customerName || '') || 'بدون اسم';
   const finalPhone = (customer?.phone || phone || realOrders[0]?.customerPhone || '').trim();
   const finalNotes = (customer?.notes || notes || '').trim();
   const regDate = formatQrShortDate(customer?.createdAt || createdAt);
@@ -701,7 +769,8 @@ export function buildOrderCustomerQrPayload({
   currencyName,
   maxLength = 520,
 }: OrderCustomerQrPayloadOptions): string {
-  const custName = (customer?.name || order.customerName || '').trim() || 'بدون اسم';
+  const custName =
+    repairGarbledContactName(customer?.name || order.customerName || '') || 'بدون اسم';
   const custMobile = (order.customerPhone || customer?.phone || '').trim() || 'غير مسجل';
   const rawFault = (order.faultDescription || '').trim().replace(/\s+/g, ' ') || 'غير محدد';
   const receivedDate = formatCountryDateYmd(order.createdAt || Date.now());

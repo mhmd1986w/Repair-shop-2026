@@ -7,24 +7,24 @@ import {
   X,
   AlertTriangle,
   Check,
-  CheckCircle2,
-  Share2,
+  Loader2,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { dbService, LocalStorageDB } from '../lib/firebase';
 import {
   saveFileToDeviceSync,
   excelWorkbookToBlobAndDataUrl,
-  shareFile,
   SaveFileResult,
 } from '../utils/fileSaver';
+import { repairGarbledContactName } from '../utils/vcfParser';
+import { BackupExportResultView } from './BackupExportResultView';
 
 interface LogsBackupModalProps {
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess: () => void | Promise<void>;
 }
 
-export const LogsBackupModal: React.FC<LogsBackupModalProps> = ({ onClose }) => {
+export const LogsBackupModal: React.FC<LogsBackupModalProps> = ({ onClose, onSuccess }) => {
   const [mode, setMode] = useState<'select' | 'export' | 'import' | 'import_preview'>('select');
   const [exportFormat, setExportFormat] = useState<'excel' | 'json'>('excel');
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -33,6 +33,7 @@ export const LogsBackupModal: React.FC<LogsBackupModalProps> = ({ onClose }) => 
     LocalStorageDB.getCollection('notification_logs').map((l) => ({ ...l, selected: true }))
   );
   const [importLogs, setImportLogs] = useState<any[]>([]);
+  const [isImporting, setIsImporting] = useState(false);
 
   // Export & import states
   const [exportResult, setExportResult] = useState<SaveFileResult | null>(null);
@@ -100,7 +101,7 @@ export const LogsBackupModal: React.FC<LogsBackupModalProps> = ({ onClose }) => 
         const exportData = logsToExport.map((l) => ({
           'رقم الإشعار': l.id,
           'رقم الطلب': l.orderId,
-          'اسم العميل': l.customerName,
+          'اسم العميل': repairGarbledContactName(l.customerName) || l.customerName || '',
           'رقم الهاتف': l.customerPhone,
           'وسيلة الإرسال': l.type === 'whatsapp' ? 'واتساب' : 'رسالة نصية',
           'الحالة':
@@ -163,36 +164,40 @@ export const LogsBackupModal: React.FC<LogsBackupModalProps> = ({ onClose }) => 
         const content = evt.target?.result;
         if (!content) return;
 
+        const data = new Uint8Array(content as ArrayBuffer);
         let importedData: any[] = [];
+        let parsedAsJson = false;
 
-        if (file.name.endsWith('.json')) {
-          const parsed = JSON.parse(content as string);
-          importedData = Array.isArray(parsed)
-            ? parsed
-            : Array.isArray(parsed.logs)
-            ? parsed.logs
-            : [];
-        } else if (file.name.endsWith('.xlsx') || file.name.endsWith('.xls')) {
-          const data = new Uint8Array(content as ArrayBuffer);
+        try {
+          const decoded = new TextDecoder('utf-8').decode(data).trim();
+          if (decoded.startsWith('{') || decoded.startsWith('[')) {
+            const parsed = JSON.parse(decoded);
+            importedData = Array.isArray(parsed)
+              ? parsed
+              : Array.isArray(parsed.logs)
+              ? parsed.logs
+              : [];
+            parsedAsJson = true;
+          }
+        } catch {
+          parsedAsJson = false;
+        }
+
+        if (!parsedAsJson) {
           const wb = XLSX.read(data, { type: 'array' });
           const sheetName = wb.SheetNames.includes('سجلات الإشعارات')
             ? 'سجلات الإشعارات'
             : wb.SheetNames[0];
           importedData = XLSX.utils.sheet_to_json(wb.Sheets[sheetName]);
-        } else {
-          setImportNotice({
-            type: 'error',
-            text: 'صيغة الملف غير مدعومة. يرجى اختيار ملف Excel أو JSON.',
-          });
-          return;
         }
 
+        const baseTs = Date.now();
         const mappedLogs = importedData
           .map((row: any, idx: number) => ({
-            id: row['رقم الإشعار'] || row.id || `LOG-${Date.now()}-${idx}`,
+            id: row['رقم الإشعار'] || row.id || `LOG-${baseTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
             orderId: row['رقم الطلب'] || row.orderId || '',
-            customerName: row['اسم العميل'] || row.customerName || '',
-            customerPhone: row['رقم الهاتف'] || row.customerPhone || '',
+            customerName: repairGarbledContactName(row['اسم العميل'] || row.customerName || '') || (row['اسم العميل'] || row.customerName || ''),
+            customerPhone: String(row['رقم الهاتف'] || row.customerPhone || '').trim(),
             type:
               row['وسيلة الإرسال'] === 'واتساب' || row.type === 'whatsapp' ? 'whatsapp' : 'sms',
             status:
@@ -203,7 +208,7 @@ export const LogsBackupModal: React.FC<LogsBackupModalProps> = ({ onClose }) => 
                 : 'pending',
             triggerEvent: row['الحدث (سبب الإرسال)'] || row.triggerEvent || 'مستورد',
             content: row['نص الرسالة'] || row.content || '',
-            timestamp: row.timestamp || Date.now(),
+            timestamp: row.timestamp || baseTs + idx,
             selected: true,
           }))
           .filter((l) => l.customerName || l.customerPhone || l.content);
@@ -220,41 +225,56 @@ export const LogsBackupModal: React.FC<LogsBackupModalProps> = ({ onClose }) => 
         setMode('import_preview');
       } catch (err) {
         console.error(err);
-        setImportNotice({ type: 'error', text: 'حدث خطأ أثناء قراءة ملف السجلات.' });
+        setImportNotice({
+          type: 'error',
+          text: 'تعذر قراءة الملف المحدد. تأكد أنه ملف سجلات صالح (Excel أو JSON).',
+        });
       }
     };
 
-    if (file.name.endsWith('.json')) {
-      reader.readAsText(file);
-    } else {
-      reader.readAsArrayBuffer(file);
-    }
+    reader.readAsArrayBuffer(file);
+    e.target.value = '';
   };
 
   const handleConfirmImport = async () => {
+    if (isImporting) return;
     setImportNotice(null);
+    const selectedToImport = importLogs.filter((l) => l.selected);
+    if (selectedToImport.length === 0) {
+      setImportNotice({ type: 'error', text: 'يرجى تحديد سجل واحد على الأقل للاستيراد.' });
+      return;
+    }
+
+    setIsImporting(true);
     try {
-      const selectedToImport = importLogs.filter((l) => l.selected);
-      if (selectedToImport.length === 0) {
-        setImportNotice({ type: 'error', text: 'يرجى تحديد سجل واحد على الأقل للاستيراد.' });
-        return;
-      }
-
       const allLogs = await dbService.getNotificationLogs();
-      const cleanSelected = selectedToImport.map(({ selected, ...clean }) => clean);
-      const newLogsList = [...allLogs, ...cleanSelected];
+      const mergedMap = new Map<string, any>();
+      allLogs.forEach((l: any) => {
+        if (l?.id) mergedMap.set(l.id, l);
+      });
 
-      LocalStorageDB.setCollection('notification_logs', newLogsList);
-      await Promise.all(cleanSelected.map((newL) => dbService.saveNotificationLog(newL)));
+      const cleanSelected = selectedToImport.map(({ selected, ...clean }) => clean);
+      cleanSelected.forEach((newL) => {
+        mergedMap.set(newL.id, newL);
+      });
+
+      LocalStorageDB.setCollection('notification_logs', Array.from(mergedMap.values()));
+
+      for (let i = 0; i < cleanSelected.length; i += 15) {
+        const chunk = cleanSelected.slice(i, i + 15);
+        await Promise.all(chunk.map((newL) => dbService.saveNotificationLog(newL)));
+      }
 
       setImportNotice({
         type: 'ok',
-        text: `تم استيراد ${cleanSelected.length} إشعار بنجاح! جاري تحديث الواجهة...`,
+        text: `تم استيراد وحفظ ${cleanSelected.length} إشعار بنجاح ✓`,
       });
-      setTimeout(() => window.location.reload(), 600);
+      await Promise.resolve(onSuccess());
     } catch (err) {
       console.error(err);
       setImportNotice({ type: 'error', text: 'حدث خطأ أثناء حفظ السجلات المستوردة.' });
+    } finally {
+      setIsImporting(false);
     }
   };
 
@@ -350,67 +370,16 @@ export const LogsBackupModal: React.FC<LogsBackupModalProps> = ({ onClose }) => 
 
         <div className="p-6">
           {exportResult ? (
-            <div className="space-y-5 animate-in fade-in duration-200 text-right">
-              <div className="w-16 h-16 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto">
-                <CheckCircle2 className="w-9 h-9 stroke-[2.2]" />
-              </div>
-              <div className="text-center space-y-1">
-                <h4 className="font-bold text-lg text-gray-800">تم تجهيز وحفظ ملف سجلات الإشعارات بنجاح! 💾</h4>
-              </div>
-              <div className="bg-gray-50 p-4 rounded-2xl border border-gray-200 space-y-2 text-xs font-sans">
-                <div className="flex justify-between items-center">
-                  <span className="text-gray-500">اسم الملف:</span>
-                  <span className="font-mono font-bold text-gray-800 dir-ltr text-left">{exportResult.fileName}</span>
-                </div>
-                {exportResult.fileSizeFormatted && (
-                  <div className="flex justify-between items-center">
-                    <span className="text-gray-500">حجم الملف:</span>
-                    <span className="font-bold text-teal-700">{exportResult.fileSizeFormatted}</span>
-                  </div>
-                )}
-              </div>
-              <div className="space-y-2">
-                {(exportResult.url || exportResult.dataUrl) && (
-                  <a
-                    href={exportResult.url || exportResult.dataUrl}
-                    download={exportResult.fileName}
-                    className="w-full py-3.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-2xl transition-all flex justify-center items-center gap-2 shadow-lg shadow-teal-500/25 text-xs"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>تنزيل الملف مباشرة وحفظه على الذاكرة 💾</span>
-                  </a>
-                )}
-                {exportBlob && (
-                  <button
-                    type="button"
-                    onClick={() => shareFile(exportBlob.blob, exportBlob.name, exportBlob.mime, exportResult.textContent)}
-                    className="w-full py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold rounded-xl border border-indigo-200/80 transition-colors flex justify-center items-center gap-2 text-xs"
-                  >
-                    <Share2 className="w-4 h-4" />
-                    <span>📲 حفظ في إدارة ملفات الهاتف / مشاركة</span>
-                  </button>
-                )}
-              </div>
-              <div className="flex gap-2 pt-2 border-t border-gray-100">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExportResult(null);
-                    setMode('export');
-                  }}
-                  className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-xl text-xs transition-colors"
-                >
-                  تصدير نسخة أخرى
-                </button>
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="flex-1 py-3 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-xs transition-colors shadow-sm"
-                >
-                  تم الانتهاء
-                </button>
-              </div>
-            </div>
+            <BackupExportResultView
+              result={exportResult}
+              blobInfo={exportBlob}
+              title="تم تجهيز وحفظ ملف سجلات الإشعارات بنجاح! 💾"
+              onExportAgain={() => {
+                setExportResult(null);
+                setMode('export');
+              }}
+              onClose={onClose}
+            />
           ) : mode === 'select' ? (
             <div className="space-y-4">
               <button
@@ -574,17 +543,30 @@ export const LogsBackupModal: React.FC<LogsBackupModalProps> = ({ onClose }) => 
 
               <div className="flex gap-3 pt-4 border-t border-gray-100">
                 <button
+                  type="button"
+                  disabled={isImporting}
                   onClick={() => setMode('import')}
-                  className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-xl transition-colors text-xs"
+                  className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 disabled:opacity-50 text-gray-700 font-bold rounded-xl transition-colors text-xs"
                 >
                   رجوع
                 </button>
                 <button
+                  type="button"
+                  disabled={isImporting}
                   onClick={handleConfirmImport}
-                  className="flex-[2] py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl transition-colors flex justify-center items-center gap-2 shadow-lg shadow-indigo-500/30 text-xs"
+                  className="flex-[2] py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold rounded-xl transition-colors flex justify-center items-center gap-2 shadow-lg shadow-indigo-500/30 text-xs"
                 >
-                  <Upload className="w-4 h-4" />
-                  استيراد المحدد ({importLogs.filter((l) => l.selected).length})
+                  {isImporting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      جاري الحفظ...
+                    </>
+                  ) : (
+                    <>
+                      <Upload className="w-4 h-4" />
+                      استيراد المحدد ({importLogs.filter((l) => l.selected).length})
+                    </>
+                  )}
                 </button>
               </div>
             </div>

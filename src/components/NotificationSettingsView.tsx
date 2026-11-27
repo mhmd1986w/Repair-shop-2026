@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useDeferredValue } from 'react';
 import { NotificationTemplate, NotificationLog, DeviceStatus, MaintenanceOrder, AppUser } from '../types';
 import { dbService, logoutUser } from '../lib/firebase';
 import { COUNTRIES_LIST } from '../utils/countries';
@@ -31,15 +31,18 @@ import { printPureContent, printHtmlViaIframe } from '../lib/printUtils';
 import { BUILT_IN_APP_DOMAIN, FIREBASE_HOSTING_DOMAIN, buildTrackingUrl, getDefaultBuiltInDomain, normalizeDomainUrl } from '../utils/appDomain';
 import { buildOrderCustomerQrPayload } from '../utils/customerBarcode';
 import {
-  HardwarePermissionKey,
-  HardwarePermissionInfo,
-  checkAllHardwarePermissions,
-  requestHardwarePermission,
   requestRealBluetoothPrinter,
   requestRealUsbPrinter,
   getGrantedBluetoothDevices,
   getGrantedUsbDevices,
 } from '../utils/hardwarePermissions';
+import {
+  decodeTextBuffer,
+  extractContactFromRow,
+  isUnclearContactName,
+  parseVcfContacts,
+  repairGarbledContactName,
+} from '../utils/vcfParser';
 import { 
   MessageSquare, 
   MessageCircle,
@@ -873,81 +876,10 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
   const [importStatus, setImportStatus] = useState<{ success: boolean; message: string } | null>(null);
   const [isImporting, setIsImporting] = useState(false);
   const [systemStorageInfo, setSystemStorageInfo] = useState({ usedBytes: 0, totalBytes: 5 * 1024 * 1024 });
-  const [isStoragePersisted, setIsStoragePersisted] = useState(false);
 
-  // Real device hardware & files permissions status
-  const [permissionsStatus, setPermissionsStatus] = useState<Record<string, string>>({
-    storage: 'prompt',
-    camera: 'prompt',
-    microphone: 'prompt',
-    contacts: 'prompt',
-    bluetooth: 'prompt',
-    usb: 'prompt',
-    serial: 'prompt',
-    notifications: 'prompt'
-  });
-  const [hardwarePermissionsMap, setHardwarePermissionsMap] = useState<
-    Partial<Record<HardwarePermissionKey, HardwarePermissionInfo>>
-  >({});
-  const [requestingHardwareKey, setRequestingHardwareKey] = useState<HardwarePermissionKey | null>(null);
-  const [hardwareNotice, setHardwareNotice] = useState<{ type: 'ok' | 'warn'; text: string } | null>(null);
-
-  const refreshHardwarePermissions = async () => {
-    try {
-      const results = await checkAllHardwarePermissions();
-      setHardwarePermissionsMap(results);
-      setIsStoragePersisted(results.storage.state === 'granted');
-      setPermissionsStatus({
-        storage: results.storage.state,
-        camera: results.camera.state,
-        microphone: results.microphone.state,
-        contacts: results.contacts.state,
-        bluetooth: results.bluetooth.state,
-        usb: results.usb.state,
-        serial: results.serial.state,
-        notifications: results.notifications.state,
-      });
-    } catch (err) {
-      console.warn('refreshHardwarePermissions error:', err);
-    }
-  };
-
-  const handleRequestHardwarePermission = async (key: HardwarePermissionKey) => {
-    setRequestingHardwareKey(key);
-    setHardwareNotice(null);
-    try {
-      const info = await requestHardwarePermission(key);
-      setHardwarePermissionsMap(prev => ({ ...prev, [key]: info }));
-      setPermissionsStatus(prev => ({ ...prev, [key]: info.state }));
-      if (key === 'storage') {
-        setIsStoragePersisted(info.state === 'granted');
-      }
-      setHardwareNotice({
-        type: info.state === 'granted' ? 'ok' : 'warn',
-        text: info.message,
-      });
-    } catch (err: any) {
-      setHardwareNotice({
-        type: 'warn',
-        text: err?.message || 'تعذر طلب الصلاحية من الجهاز.',
-      });
-    } finally {
-      setRequestingHardwareKey(null);
-    }
-  };
-
-  // Query real hardware permissions on mount and window focus
+  // Calculate storage size used in localStorage only when viewing Files/Storage sub-tab
   useEffect(() => {
-    refreshHardwarePermissions();
-    const onFocus = () => {
-      refreshHardwarePermissions();
-    };
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, []);
-
-  // Calculate storage size used in localStorage
-  useEffect(() => {
+    if (activeTab !== 'files') return;
     let total = 0;
     try {
       for (let x in localStorage) {
@@ -959,7 +891,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       console.error(e);
     }
     setSystemStorageInfo(prev => ({ ...prev, usedBytes: total }));
-  }, [orders, templates, notificationLogs, printers]);
+  }, [activeTab, orders, templates, notificationLogs, printers]);
 
   // Group orders by customer phone number to find unique names
   const customers = useMemo(() => {
@@ -1008,14 +940,26 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
     return Array.from(map.values());
   }, [orders]);
 
+  const deferredCustomerSearch = useDeferredValue(customerSearch);
+  const [visibleSettingsCustomersCount, setVisibleSettingsCustomersCount] = useState(40);
+
+  useEffect(() => {
+    setVisibleSettingsCustomersCount(40);
+  }, [deferredCustomerSearch, activeTab]);
+
   const filteredCustomers = useMemo(() => {
-    if (!customerSearch.trim()) return customers;
-    const search = customerSearch.toLowerCase();
+    if (!deferredCustomerSearch.trim()) return customers;
+    const search = deferredCustomerSearch.toLowerCase();
     return customers.filter(c => 
       c.name.toLowerCase().includes(search) || 
       c.phone.includes(search)
     );
-  }, [customers, customerSearch]);
+  }, [customers, deferredCustomerSearch]);
+
+  const visibleSettingsCustomers = useMemo(
+    () => filteredCustomers.slice(0, visibleSettingsCustomersCount),
+    [filteredCustomers, visibleSettingsCustomersCount]
+  );
 
   const handlePrintElement = (elementId: string, _title: string = 'طباعة') => {
     const element = document.getElementById(elementId);
@@ -1122,12 +1066,18 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       }
       let vcfContent = '';
       customers.forEach(c => {
-        const name = c.name ? c.name.trim() : 'عميل بدون اسم';
+        const cleanName = (repairGarbledContactName(c.name) || c.name || 'عميل بدون اسم')
+          .replace(/\\/g, '\\\\')
+          .replace(/\r?\n/g, ' ')
+          .replace(/;/g, '\\;')
+          .replace(/,/g, '\\,')
+          .trim();
         const phone = c.phone ? c.phone.trim() : '';
         if (phone) {
           vcfContent += 'BEGIN:VCARD\r\n';
           vcfContent += 'VERSION:3.0\r\n';
-          vcfContent += `FN:${name} - صيانة\r\n`;
+          vcfContent += `N:;${cleanName};;;\r\n`;
+          vcfContent += `FN:${cleanName} - صيانة\r\n`;
           vcfContent += `TEL;TYPE=CELL:${phone}\r\n`;
           vcfContent += 'END:VCARD\r\n';
         }
@@ -1137,7 +1087,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
         setImportStatus({ success: false, message: 'لا توجد أرقام هواتف صالحة للتصدير.' });
         return;
       }
-      const blob = new Blob([vcfContent], { type: 'text/vcard;charset=utf-8' });
+      const blob = new Blob(['\uFEFF' + vcfContent], { type: 'text/vcard;charset=utf-8' });
       const fileName = `techno_contacts_${new Date().toISOString().split('T')[0]}.vcf`;
       const res = await saveFileToDevice(blob, fileName, 'text/vcard', 'ملف جهات اتصال VCF');
       if (res.success) {
@@ -1163,7 +1113,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       }
       const wb = XLSX.utils.book_new();
       const data = customers.map(c => ({
-        'اسم العميل الكامل': c.name,
+        'اسم العميل الكامل': repairGarbledContactName(c.name) || c.name,
         'رقم الهاتف المحمول': c.phone,
         'إجمالي عدد الأجهزة والطلبات': c.orders.length,
         'إجمالي المبالغ التقديرية': c.totalSpent,
@@ -1192,32 +1142,110 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
     }
   };
 
-  // 1c. Import Names from Excel (XLSX)
+  // 1c. Import Names from Excel (XLSX / XLS / CSV)
   const handleImportNamesXLSX = async (file: File) => {
     setIsImporting(true);
     setImportStatus(null);
     try {
-      const data = await file.arrayBuffer();
-      const workbook = XLSX.read(data, { type: 'array' });
+      const arrayBuf = await file.arrayBuffer();
+      const bytes = new Uint8Array(arrayBuf);
+      const isZipBinary = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+      const isOleBinary = bytes.length >= 4 && bytes[0] === 0xd0 && bytes[1] === 0xcf;
+      const isCsvLike =
+        file.name.toLowerCase().endsWith('.csv') ||
+        file.name.toLowerCase().endsWith('.txt') ||
+        (!isZipBinary && !isOleBinary);
+
+      const workbook = isCsvLike
+        ? XLSX.read(decodeTextBuffer(bytes), { type: 'string' })
+        : XLSX.read(bytes, { type: 'array' });
       const sheet = workbook.Sheets[workbook.SheetNames[0]];
       const rows = XLSX.utils.sheet_to_json<any>(sheet);
-      
+
       if (rows.length === 0) {
         throw new Error('الملف فارغ أو لا يحتوي على صفوف بيانات صالحة.');
       }
 
-      let importedCount = 0;
-      for (const row of rows) {
-        const name = row['اسم العميل الكامل'] || row['الاسم الكامل'] || row['الاسم'] || row['Name'] || row['name'];
-        const phone = row['رقم الهاتف المحمول'] || row['رقم الهاتف'] || row['الهاتف'] || row['Phone'] || row['phone'];
-        
-        if (!name || !phone) continue;
+      const [existingOrders, existingCustomers] = await Promise.all([
+        dbService.getOrders(),
+        dbService.getCustomers(),
+      ]);
 
-        const orderId = `CNT-${10000 + Math.floor(Math.random() * 90000)}`;
-        const newOrder: MaintenanceOrder = {
+      const ordersByPhone = new Map<string, MaintenanceOrder[]>();
+      existingOrders.forEach((o: any) => {
+        const key = String(o.customerPhone || '').replace(/[^\d]/g, '').slice(-9);
+        if (key.length >= 6) {
+          const list = ordersByPhone.get(key) || [];
+          list.push(o);
+          ordersByPhone.set(key, list);
+        }
+      });
+
+      const customersByPhone = new Map<string, any[]>();
+      (existingCustomers || []).forEach((c: any) => {
+        const key = String(c.phone || '').replace(/[^\d]/g, '').slice(-9);
+        if (key.length >= 6) {
+          const list = customersByPhone.get(key) || [];
+          list.push(c);
+          customersByPhone.set(key, list);
+        }
+      });
+
+      const seenPhones = new Set<string>();
+      const baseTs = Date.now();
+      const ordersToSave: MaintenanceOrder[] = [];
+      const customersToSave: any[] = [];
+      let addedCount = 0;
+      let skippedCount = 0;
+
+      rows.forEach((row, idx) => {
+        const extracted = extractContactFromRow(row);
+        const cleanName = extracted.name;
+        const cleanPhone = extracted.phone;
+
+        if (!cleanName && !cleanPhone) return;
+
+        const phoneKey = cleanPhone.replace(/[^\d]/g, '').slice(-9);
+        if (phoneKey.length >= 6) {
+          if (seenPhones.has(phoneKey)) {
+            skippedCount++;
+            return;
+          }
+          seenPhones.add(phoneKey);
+
+          const matchedOrders = ordersByPhone.get(phoneKey) || [];
+          const matchedCustomers = customersByPhone.get(phoneKey) || [];
+          if (matchedOrders.length > 0 || matchedCustomers.length > 0) {
+            if (!isUnclearContactName(cleanName, cleanPhone)) {
+              matchedOrders.forEach((o) => {
+                if (isUnclearContactName(o.customerName, o.customerPhone)) {
+                  ordersToSave.push({
+                    ...o,
+                    customerName: cleanName,
+                    updatedAt: Math.max(baseTs, Number(o.updatedAt || 0) + 1),
+                  });
+                }
+              });
+              matchedCustomers.forEach((c) => {
+                if (isUnclearContactName(c.name, c.phone)) {
+                  customersToSave.push({
+                    ...c,
+                    name: cleanName,
+                    updatedAt: Math.max(baseTs, Number(c.updatedAt || 0) + 1),
+                  });
+                }
+              });
+            }
+            skippedCount++;
+            return;
+          }
+        }
+
+        const orderId = `CNT-${baseTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+        ordersToSave.push({
           id: orderId,
-          customerName: String(name).trim(),
-          customerPhone: String(phone).trim(),
+          customerName: cleanName || cleanPhone,
+          customerPhone: cleanPhone,
           deviceType: 'جهة اتصال',
           brandModel: 'مستورد من Excel',
           faultDescription: 'جهة اتصال مستوردة للهاتف',
@@ -1226,25 +1254,34 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
           technician: '',
           estimatedCost: 0,
           status: DeviceStatus.RECEIVED,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
+          createdAt: baseTs + idx,
+          updatedAt: baseTs + idx,
           expectedDeliveryDate: formatCountryDateYmd(),
           statusHistory: [
             {
               status: DeviceStatus.RECEIVED,
-              timestamp: Date.now(),
+              timestamp: baseTs + idx,
               note: 'تم استيراد جهة الاتصال بنجاح من ملف Excel أسماء العملاء.',
               updatedBy: 'استيراد إكسل الأسماء'
             }
           ]
-        };
-        await dbService.saveOrder(newOrder);
-        importedCount++;
+        });
+        addedCount++;
+      });
+
+      if (customersToSave.length > 0) {
+        await dbService.saveCustomersBatch(customersToSave);
+      }
+      if (ordersToSave.length > 0) {
+        await dbService.saveOrdersBatch(ordersToSave);
       }
 
       setImportStatus({
         success: true,
-        message: `تم بنجاح استيراد وحفظ ${importedCount} اسم وجهة اتصال من ملف Excel إلى قاعدة البيانات السحابية والمحلية!`
+        message:
+          skippedCount > 0
+            ? `تم استيراد وحفظ ${addedCount} اسم جديد من ملف Excel (وتخطي ${skippedCount} مكرر) ✓`
+            : `تم بنجاح استيراد وحفظ ${addedCount} اسم وجهة اتصال من ملف Excel إلى قاعدة البيانات السحابية والمحلية!`
       });
 
       if (onRefreshData) {
@@ -1265,43 +1302,89 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
     setIsImporting(true);
     setImportStatus(null);
     try {
-      const text = await file.text();
-      const lines = text.split('\n');
-      let currentName = '';
-      let currentPhone = '';
-      const importedContacts: { name: string; phone: string }[] = [];
-
-      for (let line of lines) {
-        line = line.trim();
-        if (line.startsWith('FN:')) {
-          currentName = line.substring(3).replace(/ - صيانة$/, '').trim();
-        } else if (line.startsWith('TEL;')) {
-          const colonIdx = line.lastIndexOf(':');
-          if (colonIdx !== -1) {
-            currentPhone = line.substring(colonIdx + 1).replace(/[\s+-]/g, '').trim();
-          }
-        } else if (line.startsWith('TEL:')) {
-          currentPhone = line.substring(4).replace(/[\s+-]/g, '').trim();
-        } else if (line === 'END:VCARD') {
-          if (currentName && currentPhone) {
-            importedContacts.push({ name: currentName, phone: currentPhone });
-          }
-          currentName = '';
-          currentPhone = '';
-        }
-      }
+      const buffer = new Uint8Array(await file.arrayBuffer());
+      const importedContacts = parseVcfContacts(buffer).filter((c) => c.name || c.phone);
 
       if (importedContacts.length === 0) {
         throw new Error('لم يتم العثور على أي جهات اتصال صالحة في ملف VCF.');
       }
 
-      let count = 0;
-      for (const c of importedContacts) {
-        const orderId = `CNT-${10000 + Math.floor(Math.random() * 90000)}`;
-        const newOrder: MaintenanceOrder = {
+      const [existingOrders, existingCustomers] = await Promise.all([
+        dbService.getOrders(),
+        dbService.getCustomers(),
+      ]);
+
+      const ordersByPhone = new Map<string, MaintenanceOrder[]>();
+      existingOrders.forEach((o: any) => {
+        const key = String(o.customerPhone || '').replace(/[^\d]/g, '').slice(-9);
+        if (key.length >= 6) {
+          const list = ordersByPhone.get(key) || [];
+          list.push(o);
+          ordersByPhone.set(key, list);
+        }
+      });
+
+      const customersByPhone = new Map<string, any[]>();
+      (existingCustomers || []).forEach((c: any) => {
+        const key = String(c.phone || '').replace(/[^\d]/g, '').slice(-9);
+        if (key.length >= 6) {
+          const list = customersByPhone.get(key) || [];
+          list.push(c);
+          customersByPhone.set(key, list);
+        }
+      });
+
+      const seenPhones = new Set<string>();
+      const baseTs = Date.now();
+      const ordersToSave: MaintenanceOrder[] = [];
+      const customersToSave: any[] = [];
+      let addedCount = 0;
+      let skippedCount = 0;
+
+      importedContacts.forEach((c, idx) => {
+        const cleanName = repairGarbledContactName(c.name) || c.phone || 'بدون اسم';
+        const cleanPhone = String(c.phone || '').trim();
+        const phoneKey = cleanPhone.replace(/[^\d]/g, '').slice(-9);
+        if (phoneKey.length >= 6) {
+          if (seenPhones.has(phoneKey)) {
+            skippedCount++;
+            return;
+          }
+          seenPhones.add(phoneKey);
+
+          const matchedOrders = ordersByPhone.get(phoneKey) || [];
+          const matchedCustomers = customersByPhone.get(phoneKey) || [];
+          if (matchedOrders.length > 0 || matchedCustomers.length > 0) {
+            if (!isUnclearContactName(cleanName, cleanPhone)) {
+              matchedOrders.forEach((o) => {
+                if (isUnclearContactName(o.customerName, o.customerPhone)) {
+                  ordersToSave.push({
+                    ...o,
+                    customerName: cleanName,
+                    updatedAt: Math.max(baseTs, Number(o.updatedAt || 0) + 1),
+                  });
+                }
+              });
+              matchedCustomers.forEach((cust) => {
+                if (isUnclearContactName(cust.name, cust.phone)) {
+                  customersToSave.push({
+                    ...cust,
+                    name: cleanName,
+                    updatedAt: Math.max(baseTs, Number(cust.updatedAt || 0) + 1),
+                  });
+                }
+              });
+            }
+            skippedCount++;
+            return;
+          }
+        }
+
+        const orderId = `CNT-${baseTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+        ordersToSave.push({
           id: orderId,
-          customerName: c.name,
-          customerPhone: c.phone,
+          customerName: cleanName,
+          customerPhone: cleanPhone,
           deviceType: 'جهة اتصال',
           brandModel: 'مستورد من VCF',
           faultDescription: 'جهة اتصال مستوردة للهاتف',
@@ -1310,25 +1393,34 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
           technician: '',
           estimatedCost: 0,
           status: DeviceStatus.RECEIVED,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
+          createdAt: baseTs + idx,
+          updatedAt: baseTs + idx,
           expectedDeliveryDate: formatCountryDateYmd(),
           statusHistory: [
             {
               status: DeviceStatus.RECEIVED,
-              timestamp: Date.now(),
+              timestamp: baseTs + idx,
               note: 'تم استيراد جهة الاتصال بنجاح من ملف VCF للموبايل.',
               updatedBy: 'استيراد VCF'
             }
           ]
-        };
-        await dbService.saveOrder(newOrder);
-        count++;
+        });
+        addedCount++;
+      });
+
+      if (customersToSave.length > 0) {
+        await dbService.saveCustomersBatch(customersToSave);
+      }
+      if (ordersToSave.length > 0) {
+        await dbService.saveOrdersBatch(ordersToSave);
       }
 
       setImportStatus({
         success: true,
-        message: `تم بنجاح استيراد وحفظ ${count} جهة اتصال من ملف VCF إلى قاعدة البيانات السحابية!`
+        message:
+          skippedCount > 0
+            ? `تم استيراد وحفظ ${addedCount} جهة اتصال جديدة من ملف VCF (وتخطي ${skippedCount} مكررة) ✓`
+            : `تم بنجاح استيراد وحفظ ${addedCount} جهة اتصال من ملف VCF إلى قاعدة البيانات السحابية!`
       });
 
       if (onRefreshData) {
@@ -1356,7 +1448,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
 
       // Sheet 1: Customers Directory Summary
       const customersData = customers.map(c => ({
-        'اسم العميل الكامل': c.name,
+        'اسم العميل الكامل': repairGarbledContactName(c.name) || c.name,
         'رقم الهاتف المحمول': c.phone,
         'إجمالي عدد الأجهزة والطلبات': c.orders.length,
         'إجمالي المبالغ التقديرية (بالمجمل)': c.totalSpent,
@@ -1369,7 +1461,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       // Sheet 2: All Maintenance Orders Detailed Records
       const ordersData = orders.map(o => ({
         'رقم الطلب': o.id,
-        'اسم العميل': o.customerName || '',
+        'اسم العميل': repairGarbledContactName(o.customerName) || o.customerName || '',
         'رقم الهاتف': o.customerPhone,
         'نوع الجهاز': o.deviceType,
         'الموديل/الماركة': o.brandModel,
@@ -1893,32 +1985,17 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
     }
   };
 
-  // 7. Storage Persistence Request
-  const handleRequestPersistence = async () => {
-    if (navigator.storage && navigator.storage.persist) {
-      try {
-        const granted = await navigator.storage.persist();
-        setIsStoragePersisted(granted);
-        setPermissionsStatus(prev => ({ ...prev, storage: granted ? 'granted' : 'denied' }));
-        if (granted) {
-          alert('تم تفعيل التخزين الدائم طويل الأمد بنجاح! سيتم الاحتفاظ بكافة بيانات الصيانة دون حذف تلقائي من المتصفح.');
-        } else {
-          alert('تم رفض طلب التخزين الدائم من قبل المتصفح، أو قيود إطار العمل (iFrame). سيستمر الحفظ بشكل تلقائي في الذاكرة الحالية.');
-        }
-      } catch (err: any) {
-        console.error(err);
-        alert('تعذر استدعاء واجهة التخزين الدائم مباشرة بسبب قيود أمان المتصفح.');
-      }
-    } else {
-      alert('ميزة التخزين الدائم المتقدم غير مدعومة في هذا المتصفح حالياً.');
-    }
-  };
-
-  // 8. Contact Picker API integration
+  // 7. Contact Picker API integration (with graceful WebView fallback)
   const handleImportMobileContacts = async () => {
-    const contactsSupported = 'contacts' in navigator && 'select' in (navigator as any);
+    const ua = navigator.userAgent || '';
+    const isWebView = /;\s*wv\)/i.test(ua) || (/Android/i.test(ua) && /Version\/\d+\.\d+/i.test(ua));
+    const contactsSupported =
+      !isWebView &&
+      'contacts' in navigator &&
+      typeof (navigator as any).contacts?.select === 'function';
+
     if (!contactsSupported) {
-      alert('ميزة استيراد جهات الاتصال مدعومة فقط في متصفحات الهواتف الذكية الحديثة (مثل Chrome لنظام Android). يرجى فتح البرنامج من الجوال لتفعيل هذه الميزة.');
+      setShowNamesBackupModal(true);
       return;
     }
     try {
@@ -1926,49 +2003,109 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       const opts = { multiple: true };
       const selectedContacts = await (navigator as any).contacts.select(props, opts);
       if (selectedContacts && selectedContacts.length > 0) {
+        const [existingOrders, existingCustomers] = await Promise.all([
+          dbService.getOrders(),
+          dbService.getCustomers(),
+        ]);
+        const ordersToSave: MaintenanceOrder[] = [];
+        const customersToSave: any[] = [];
+        const baseTs = Date.now();
         let importCount = 0;
-        for (const contact of selectedContacts) {
-          const name = contact.name?.[0] || 'عميل جوال مستورد';
-          const phone = contact.tel?.[0] || '';
+
+        for (let idx = 0; idx < selectedContacts.length; idx++) {
+          const contact = selectedContacts[idx];
+          const phone = String(contact.tel?.[0] || '').trim();
+          const rawName = String(contact.name?.[0] || '').trim();
+          const name = repairGarbledContactName(rawName) || rawName || phone || 'بدون اسم';
+          if (!phone && !rawName) continue;
+
+          const phoneKey = phone.replace(/[^\d]/g, '').slice(-9);
+          const matchedOrders =
+            phoneKey.length >= 6
+              ? existingOrders.filter(
+                  (o: any) => String(o.customerPhone || '').replace(/[^\d]/g, '').slice(-9) === phoneKey
+                )
+              : [];
+          const matchedCustomers =
+            phoneKey.length >= 6
+              ? (existingCustomers || []).filter(
+                  (c: any) => String(c.phone || '').replace(/[^\d]/g, '').slice(-9) === phoneKey
+                )
+              : [];
+
+          if (matchedOrders.length > 0 || matchedCustomers.length > 0) {
+            if (!isUnclearContactName(name, phone)) {
+              matchedOrders.forEach((o: any) => {
+                if (isUnclearContactName(o.customerName, o.customerPhone)) {
+                  ordersToSave.push({
+                    ...o,
+                    customerName: name,
+                    updatedAt: Math.max(baseTs, Number(o.updatedAt || 0) + 1),
+                  });
+                }
+              });
+              matchedCustomers.forEach((c: any) => {
+                if (isUnclearContactName(c.name, c.phone)) {
+                  customersToSave.push({
+                    ...c,
+                    name,
+                    updatedAt: Math.max(baseTs, Number(c.updatedAt || 0) + 1),
+                  });
+                }
+              });
+            }
+            importCount++;
+            continue;
+          }
+
           if (phone) {
-            const orderId = 'ORD-' + (1000 + Math.floor(Math.random() * 90000));
-            const newOrder: MaintenanceOrder = {
+            const orderId = `CNT-${baseTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+            ordersToSave.push({
               id: orderId,
               customerName: name,
               customerPhone: phone,
               deviceType: 'جهة اتصال',
               brandModel: 'مستورد من الهاتف',
               serialNumber: '',
-              faultDescription: 'صيانة وفحص دوري',
+              faultDescription: 'جهة اتصال مستوردة للهاتف',
               estimatedCost: 0,
-              status: DeviceStatus.DELIVERED,
-              createdAt: Date.now(),
-              updatedAt: Date.now(),
+              status: DeviceStatus.RECEIVED,
+              createdAt: baseTs + idx,
+              updatedAt: baseTs + idx,
               expectedDeliveryDate: formatCountryDateYmd(),
               statusHistory: [
                 {
-                  status: DeviceStatus.DELIVERED,
-                  timestamp: Date.now(),
+                  status: DeviceStatus.RECEIVED,
+                  timestamp: baseTs + idx,
                   note: 'تم استيراد جهة الاتصال مباشرة من قائمة الهاتف المحمول.',
                   updatedBy: 'مزامنة جهات الاتصال'
                 }
               ],
-              technician: 'غير محدد',
-              notes: 'تم استيراد هذا العميل من جهات اتصال الجوال الخاصة بالفني.'
-            };
-            await dbService.saveOrder(newOrder);
+              technician: '',
+              notes: 'تم استيراد هذا العميل من جهات اتصال الجوال.'
+            });
             importCount++;
           }
         }
-        setPermissionsStatus(prev => ({ ...prev, contacts: 'granted' }));
-        alert(`تم بنجاح مزامنة واستيراد ${importCount} جهة اتصال وحفظهم كعملاء مسجلين في قاعدة البيانات!`);
+
+        if (customersToSave.length > 0) {
+          await dbService.saveCustomersBatch(customersToSave);
+        }
+        if (ordersToSave.length > 0) {
+          await dbService.saveOrdersBatch(ordersToSave);
+        }
+
+        setImportStatus({
+          success: true,
+          message: `تم بنجاح مزامنة واستيراد ${importCount} جهة اتصال وحفظهم في قاعدة البيانات!`,
+        });
         if (onRefreshData) {
           await onRefreshData();
         }
       }
     } catch (err: any) {
-      console.error(err);
-      alert(`عذراً، فشل استيراد جهات الاتصال: ${err.message || 'تم إلغاء العملية أو لم يتم منح الصلاحية.'}`);
+      console.warn('handleImportMobileContacts fallback:', err);
+      setShowNamesBackupModal(true);
     }
   };
 
@@ -2177,7 +2314,6 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
         if (!combined.some(p => p.id === realPrinter.id)) {
           combined.unshift(realPrinter);
         }
-        setPermissionsStatus(prev => ({ ...prev, bluetooth: 'granted' }));
         setBtScanMessage(`تم الاتصال الحقيقي بجهاز البلوتوث "${res.device.name}" بنجاح. يمكنك إضافته الآن.`);
       } else if (combined.length > 0) {
         setBtScanMessage(`تم العثور على ${combined.length} جهاز بلوتوث مقترن مسبقاً.`);
@@ -2187,7 +2323,6 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
 
       setScannedBtPrinters(combined);
       setBtScanProgress(100);
-      await refreshHardwarePermissions();
     } catch (err: any) {
       setBtScanMessage(err?.message || 'تعذر الوصول إلى بلوتوث الجهاز.');
       setBtScanProgress(100);
@@ -2234,7 +2369,6 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
         if (!combined.some(p => p.id === realPrinter.id)) {
           combined.unshift(realPrinter);
         }
-        setPermissionsStatus(prev => ({ ...prev, usb: 'granted' }));
         setUsbScanMessage(`تم اكتشاف ومنح الوصول لجهاز USB الحقيقي "${res.device.name}" بنجاح.`);
       } else if (combined.length > 0) {
         setUsbScanMessage(`تم العثور على ${combined.length} جهاز USB متصل ومصرح به.`);
@@ -2244,7 +2378,6 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
 
       setScannedUsbPrinters(combined);
       setUsbScanProgress(100);
-      await refreshHardwarePermissions();
     } catch (err: any) {
       setUsbScanMessage(err?.message || 'تعذر الوصول إلى منافذ USB في الجهاز.');
       setUsbScanProgress(100);
@@ -2924,7 +3057,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-50 font-sans text-xs text-gray-700">
-                    {filteredCustomers.map((customer) => (
+                    {visibleSettingsCustomers.map((customer) => (
                       <tr key={customer.phone} className="hover:bg-gray-50/40 transition-colors">
                         <td className="py-4 px-6 font-bold text-gray-900 flex items-center gap-2">
                           <div className="w-8 h-8 rounded-full bg-teal-50 text-teal-700 flex items-center justify-center font-bold text-xs shrink-0">
@@ -3009,6 +3142,17 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
                     ))}
                   </tbody>
                 </table>
+                {visibleSettingsCustomersCount < filteredCustomers.length && (
+                  <div className="p-4 border-t border-gray-100 flex justify-center bg-gray-50/40">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleSettingsCustomersCount((prev) => prev + 50)}
+                      className="px-5 py-2 bg-white hover:bg-teal-50 text-teal-700 border border-teal-200 rounded-xl text-xs font-sans font-bold transition-colors cursor-pointer"
+                    >
+                      عرض المزيد ({filteredCustomers.length - visibleSettingsCustomersCount} متبقي)
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -3147,114 +3291,6 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
                       <Download className="w-4 h-4" />
                       النسخ الاحتياطي والاستعادة 
                     </button>
-                  </div>
-                </div>
-
-                {/* Real Device Hardware & Unrestricted File Access Permissions */}
-                <div className="space-y-3 pb-4 border-b border-gray-100">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <ShieldCheck className="w-4 h-4 text-teal-600 shrink-0" />
-                      <h4 className="font-bold text-xs text-gray-800">صلاحيات عتاد الجهاز والملفات الحقيقية</h4>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={refreshHardwarePermissions}
-                      className="text-[10px] font-bold text-teal-700 hover:text-teal-800 flex items-center gap-1 px-2 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 transition-colors"
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                      <span>تحديث الحالة</span>
-                    </button>
-                  </div>
-
-                  {hardwareNotice && (
-                    <div
-                      className={`p-2.5 rounded-xl text-[11px] font-bold border leading-relaxed ${
-                        hardwareNotice.type === 'ok'
-                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                          : 'bg-amber-50 border-amber-200 text-amber-900'
-                      }`}
-                    >
-                      {hardwareNotice.text}
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {([
-                      { key: 'storage' as HardwarePermissionKey, label: 'الوصول الكامل للملفات والمجلدات', icon: HardDrive },
-                      { key: 'camera' as HardwarePermissionKey, label: 'الكاميرا ومسح الباركود', icon: Camera },
-                      { key: 'microphone' as HardwarePermissionKey, label: 'المايكروفون والإملاء الصوتي', icon: Mic },
-                      { key: 'bluetooth' as HardwarePermissionKey, label: 'طابعات وأجهزة البلوتوث', icon: Bluetooth },
-                      { key: 'usb' as HardwarePermissionKey, label: 'منافذ وطابعات USB', icon: Usb },
-                      { key: 'serial' as HardwarePermissionKey, label: 'المنافذ التسلسلية (COM)', icon: Cpu },
-                      { key: 'notifications' as HardwarePermissionKey, label: 'إشعارات النظام', icon: Bell },
-                      { key: 'contacts' as HardwarePermissionKey, label: 'جهات اتصال الجهاز', icon: Users },
-                    ]).map(({ key, label, icon: Icon }) => {
-                      const state = permissionsStatus[key] || 'prompt';
-                      const info = hardwarePermissionsMap[key];
-                      const isGranted = state === 'granted';
-                      const isDenied = state === 'denied';
-                      const isUnsupported = state === 'unsupported';
-                      const isLoading = requestingHardwareKey === key;
-
-                      return (
-                        <div
-                          key={key}
-                          className={`p-2.5 rounded-2xl border flex flex-col justify-between gap-2 ${
-                            isGranted
-                              ? 'bg-emerald-50/60 border-emerald-200'
-                              : isDenied
-                              ? 'bg-rose-50/60 border-rose-200'
-                              : 'bg-gray-50 border-gray-200'
-                          }`}
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <Icon className={`w-3.5 h-3.5 shrink-0 ${isGranted ? 'text-emerald-600' : 'text-teal-600'}`} />
-                              <span className="text-[11px] font-bold text-gray-800 truncate">{label}</span>
-                            </div>
-                            <span
-                              className={`px-1.5 py-0.5 rounded-md text-[9px] font-bold shrink-0 ${
-                                isGranted
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : isDenied
-                                  ? 'bg-rose-100 text-rose-800'
-                                  : isUnsupported
-                                  ? 'bg-gray-200 text-gray-600'
-                                  : 'bg-amber-100 text-amber-800'
-                              }`}
-                            >
-                              {isGranted ? 'مفعّلة' : isDenied ? 'مرفوضة' : isUnsupported ? 'غير مدعومة' : 'بحاجة إذن'}
-                            </span>
-                          </div>
-                          {info?.details && (
-                            <div className="text-[10px] text-teal-700 font-medium truncate">
-                              {info.details}
-                            </div>
-                          )}
-                          <button
-                            type="button"
-                            disabled={isLoading || isUnsupported}
-                            onClick={() => handleRequestHardwarePermission(key)}
-                            className={`w-full py-1.5 px-2.5 rounded-xl text-[10px] font-bold transition-colors ${
-                              isGranted
-                                ? 'bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-200'
-                                : 'bg-slate-800 hover:bg-slate-900 disabled:opacity-45 text-white'
-                            }`}
-                          >
-                            {isLoading
-                              ? 'جاري الطلب...'
-                              : isGranted
-                              ? key === 'storage'
-                                ? 'تغيير مجلد الحفظ المباشر'
-                                : key === 'bluetooth' || key === 'usb' || key === 'serial'
-                                ? 'ربط جهاز إضافي'
-                                : 'تم التفعيل ✓'
-                              : 'منح الصلاحية الآن'}
-                          </button>
-                        </div>
-                      );
-                    })}
                   </div>
                 </div>
 
@@ -4150,21 +4186,30 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       {showLogsBackupModal && (
         <LogsBackupModal 
           onClose={() => setShowLogsBackupModal(false)} 
-          onSuccess={() => setShowLogsBackupModal(false)}
+          onSuccess={async () => {
+            if (onRefreshData) await onRefreshData();
+            setShowLogsBackupModal(false);
+          }}
         />
       )}
 
       {showOrdersBackupModal && (
         <OrdersBackupModal 
           onClose={() => setShowOrdersBackupModal(false)} 
-          onSuccess={() => setShowOrdersBackupModal(false)}
+          onSuccess={async () => {
+            if (onRefreshData) await onRefreshData();
+            setShowOrdersBackupModal(false);
+          }}
         />
       )}
 
       {showNamesBackupModal && (
         <NamesBackupModal 
           onClose={() => setShowNamesBackupModal(false)} 
-          onSuccess={() => setShowNamesBackupModal(false)}
+          onSuccess={async () => {
+            if (onRefreshData) await onRefreshData();
+            setShowNamesBackupModal(false);
+          }}
         />
       )}
 

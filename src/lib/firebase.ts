@@ -30,6 +30,57 @@ import {
 } from 'firebase/firestore';
 
 import firebaseConfig from '../../firebase-applet-config.json';
+import { isGarbledContactName, isUnclearContactName, repairGarbledContactName } from '../utils/vcfParser';
+
+function sanitizeOrderNameRecord<T extends Record<string, any>>(order: T): { record: T; changed: boolean } {
+  if (!order || typeof order.customerName !== 'string') return { record: order, changed: false };
+  const raw = order.customerName.trim();
+  const repaired = repairGarbledContactName(raw);
+  if (repaired && repaired !== raw) {
+    return {
+      record: {
+        ...order,
+        customerName: repaired,
+        updatedAt: Math.max(Date.now(), (order.updatedAt || order.createdAt || 0) + 1),
+      },
+      changed: true,
+    };
+  }
+  return { record: order, changed: false };
+}
+
+function sanitizeCustomerNameRecord<T extends Record<string, any>>(cust: T): { record: T; changed: boolean } {
+  if (!cust || typeof cust.name !== 'string') return { record: cust, changed: false };
+  const raw = cust.name.trim();
+  const repaired = repairGarbledContactName(raw);
+  if (repaired && repaired !== raw) {
+    return {
+      record: {
+        ...cust,
+        name: repaired,
+        updatedAt: Math.max(Date.now(), (cust.updatedAt || cust.createdAt || 0) + 1),
+      },
+      changed: true,
+    };
+  }
+  return { record: cust, changed: false };
+}
+
+function sanitizeLogNameRecord<T extends Record<string, any>>(log: T): { record: T; changed: boolean } {
+  if (!log || typeof log.customerName !== 'string') return { record: log, changed: false };
+  const raw = log.customerName.trim();
+  const repaired = repairGarbledContactName(raw);
+  if (repaired && repaired !== raw) {
+    return {
+      record: {
+        ...log,
+        customerName: repaired,
+      },
+      changed: true,
+    };
+  }
+  return { record: log, changed: false };
+}
 
 // Use the imported configuration directly
 // The database ID is also available in the config
@@ -712,11 +763,27 @@ export class LocalStorageDB {
 // unified data access layer to seamlessly switch between Firestore and LocalStorage
 export const dbService = {
   async getOrders(): Promise<any[]> {
-    return LocalStorageDB.getCollection('orders');
+    const list = LocalStorageDB.getCollection('orders');
+    let mutated = false;
+    const cleaned = list.map((o) => {
+      const res = sanitizeOrderNameRecord(o);
+      if (res.changed) mutated = true;
+      return res.record;
+    });
+    if (mutated) LocalStorageDB.setCollection('orders', cleaned);
+    return cleaned;
   },
 
   async getCustomers(): Promise<any[]> {
-    return LocalStorageDB.getCollection('customers');
+    const list = LocalStorageDB.getCollection('customers');
+    let mutated = false;
+    const cleaned = list.map((c) => {
+      const res = sanitizeCustomerNameRecord(c);
+      if (res.changed) mutated = true;
+      return res.record;
+    });
+    if (mutated) LocalStorageDB.setCollection('customers', cleaned);
+    return cleaned;
   },
 
   async saveCustomer(customer: any): Promise<void> {
@@ -888,8 +955,8 @@ export const dbService = {
     
     if (canUseFirestore()) {
       try {
-        for (let i = 0; i < orders.length; i += 500) {
-          const chunk = orders.slice(i, i + 500);
+        for (let i = 0; i < orders.length; i += 400) {
+          const chunk = orders.slice(i, i + 400);
           const batch = writeBatch(db);
           chunk.forEach(order => {
             batch.delete(getUserOrderDoc(order.id));
@@ -962,7 +1029,15 @@ export const dbService = {
 
   // Notification logs
   async getNotificationLogs(): Promise<any[]> {
-    return LocalStorageDB.getCollection('notification_logs');
+    const list = LocalStorageDB.getCollection('notification_logs');
+    let mutated = false;
+    const cleaned = list.map((l) => {
+      const res = sanitizeLogNameRecord(l);
+      if (res.changed) mutated = true;
+      return res.record;
+    });
+    if (mutated) LocalStorageDB.setCollection('notification_logs', cleaned);
+    return cleaned;
   },
 
   async saveNotificationLog(log: any): Promise<void> {
@@ -1039,25 +1114,49 @@ export const dbService = {
       });
 
       const mergedOrdersMap = new Map<string, any>();
-      remoteOrders.forEach(o => mergedOrdersMap.set(o.id, o));
+      const ordersToUploadMap = new Map<string, any>();
 
-      // Collect local updates to upload
-      const ordersToUpload: any[] = [];
-      for (const localOrder of localOrders) {
-        if (!localOrder || !localOrder.id) continue;
+      remoteOrders.forEach((rawRemote) => {
+        if (!rawRemote?.id) return;
+        const { record, changed } = sanitizeOrderNameRecord(rawRemote);
+        mergedOrdersMap.set(record.id, record);
+        if (changed) {
+          ordersToUploadMap.set(record.id, record);
+        }
+      });
+
+      // Collect local updates to upload (preferring clear/repaired names over garbled remote names)
+      for (const rawLocalOrder of localOrders) {
+        if (!rawLocalOrder || !rawLocalOrder.id) continue;
+        const { record: localOrder, changed: localChanged } = sanitizeOrderNameRecord(rawLocalOrder);
         const remoteOrder = mergedOrdersMap.get(localOrder.id);
         if (!remoteOrder) {
-          ordersToUpload.push(localOrder);
+          ordersToUploadMap.set(localOrder.id, localOrder);
           mergedOrdersMap.set(localOrder.id, localOrder);
         } else {
           const localUpdated = localOrder.updatedAt || localOrder.createdAt || 0;
           const remoteUpdated = remoteOrder.updatedAt || remoteOrder.createdAt || 0;
-          if (localUpdated > remoteUpdated) {
-            ordersToUpload.push(localOrder);
+          const localHasBetterName =
+            !isUnclearContactName(localOrder.customerName, localOrder.customerPhone) &&
+            (isGarbledContactName(remoteOrder.customerName) ||
+              isUnclearContactName(remoteOrder.customerName, remoteOrder.customerPhone));
+          const remoteHasBetterName =
+            !isUnclearContactName(remoteOrder.customerName, remoteOrder.customerPhone) &&
+            (isGarbledContactName(localOrder.customerName) ||
+              isUnclearContactName(localOrder.customerName, localOrder.customerPhone));
+          if (localUpdated > remoteUpdated && remoteHasBetterName) {
+            const merged = { ...localOrder, customerName: remoteOrder.customerName };
+            ordersToUploadMap.set(merged.id, merged);
+            mergedOrdersMap.set(merged.id, merged);
+          } else if (localUpdated > remoteUpdated || localHasBetterName) {
+            ordersToUploadMap.set(localOrder.id, localOrder);
             mergedOrdersMap.set(localOrder.id, localOrder);
+          } else if (localChanged && !ordersToUploadMap.has(remoteOrder.id)) {
+            mergedOrdersMap.set(remoteOrder.id, remoteOrder);
           }
         }
       }
+      const ordersToUpload = Array.from(ordersToUploadMap.values());
 
       // Batch upload local updates in efficient chunks to user-isolated collection
       if (ordersToUpload.length > 0) {
@@ -1098,24 +1197,46 @@ export const dbService = {
           });
 
           const mergedCustomersMap = new Map<string, any>();
-          remoteCustomers.forEach((c) => mergedCustomersMap.set(c.id, c));
+          const customersToUploadMap = new Map<string, any>();
 
-          const customersToUpload: any[] = [];
-          for (const localCust of localCustomers) {
-            if (!localCust || !localCust.id) continue;
+          remoteCustomers.forEach((rawRemoteCust) => {
+            if (!rawRemoteCust?.id) return;
+            const { record, changed } = sanitizeCustomerNameRecord(rawRemoteCust);
+            mergedCustomersMap.set(record.id, record);
+            if (changed) {
+              customersToUploadMap.set(record.id, record);
+            }
+          });
+
+          for (const rawLocalCust of localCustomers) {
+            if (!rawLocalCust || !rawLocalCust.id) continue;
+            const { record: localCust } = sanitizeCustomerNameRecord(rawLocalCust);
             const remoteCust = mergedCustomersMap.get(localCust.id);
             if (!remoteCust) {
-              customersToUpload.push(localCust);
+              customersToUploadMap.set(localCust.id, localCust);
               mergedCustomersMap.set(localCust.id, localCust);
             } else {
               const localUpdated = localCust.updatedAt || localCust.createdAt || 0;
               const remoteUpdated = remoteCust.updatedAt || remoteCust.createdAt || 0;
-              if (localUpdated > remoteUpdated) {
-                customersToUpload.push(localCust);
+              const localHasBetterName =
+                !isUnclearContactName(localCust.name, localCust.phone) &&
+                (isGarbledContactName(remoteCust.name) ||
+                  isUnclearContactName(remoteCust.name, remoteCust.phone));
+              const remoteHasBetterName =
+                !isUnclearContactName(remoteCust.name, remoteCust.phone) &&
+                (isGarbledContactName(localCust.name) ||
+                  isUnclearContactName(localCust.name, localCust.phone));
+              if (localUpdated > remoteUpdated && remoteHasBetterName) {
+                const merged = { ...localCust, name: remoteCust.name };
+                customersToUploadMap.set(merged.id, merged);
+                mergedCustomersMap.set(merged.id, merged);
+              } else if (localUpdated > remoteUpdated || localHasBetterName) {
+                customersToUploadMap.set(localCust.id, localCust);
                 mergedCustomersMap.set(localCust.id, localCust);
               }
             }
           }
+          const customersToUpload = Array.from(customersToUploadMap.values());
 
           if (customersToUpload.length > 0) {
             try {
@@ -1157,17 +1278,24 @@ export const dbService = {
       });
 
       const mergedLogsMap = new Map<string, any>();
-      remoteLogs.forEach(l => mergedLogsMap.set(l.id, l));
+      const logsToUploadMap = new Map<string, any>();
+      remoteLogs.forEach((rawLog) => {
+        if (!rawLog?.id) return;
+        const { record, changed } = sanitizeLogNameRecord(rawLog);
+        mergedLogsMap.set(record.id, record);
+        if (changed) logsToUploadMap.set(record.id, record);
+      });
 
-      const logsToUpload: any[] = [];
-      for (const localLog of localLogs) {
-        if (!localLog || !localLog.id) continue;
+      for (const rawLocalLog of localLogs) {
+        if (!rawLocalLog || !rawLocalLog.id) continue;
+        const { record: localLog } = sanitizeLogNameRecord(rawLocalLog);
         const remoteLog = mergedLogsMap.get(localLog.id);
         if (!remoteLog) {
-          logsToUpload.push(localLog);
+          logsToUploadMap.set(localLog.id, localLog);
           mergedLogsMap.set(localLog.id, localLog);
         }
       }
+      const logsToUpload = Array.from(logsToUploadMap.values());
 
       if (logsToUpload.length > 0) {
         try {

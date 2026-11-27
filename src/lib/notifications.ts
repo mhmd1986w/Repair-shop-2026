@@ -470,3 +470,30 @@ export function openWhatsAppDirectly(phone: string, text: string): void {
     }
   }
 }
+
+// Open native SMS composer smoothly without popup blockers or blank tabs in iframes/WebView
+export function openSmsDirectly(phone: string, text: string): void {
+  if (typeof window === 'undefined') return;
+  const clean = (phone || '').replace(/[\s()-]/g, '').trim();
+  if (!clean) return;
+  const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const sep = isIOS ? '&' : '?';
+  const smsUrl = `sms:${clean}${text ? `${sep}body=${encodeURIComponent(text)}` : ''}`;
+  try {
+    const link = document.createElement('a');
+    link.href = smsUrl;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    setTimeout(() => {
+      try {
+        if (document.body.contains(link)) {
+          document.body.removeChild(link);
+        }
+      } catch {}
+    }, 600);
+  } catch {
+    window.location.href = smsUrl;
+  }
+}
+

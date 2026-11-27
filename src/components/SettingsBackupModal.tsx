@@ -7,16 +7,24 @@ import {
   X,
   AlertTriangle,
   Check,
-  CheckCircle2,
-  Share2,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
+import { dbService } from '../lib/firebase';
 import {
   saveFileToDeviceSync,
   excelWorkbookToBlobAndDataUrl,
-  shareFile,
   SaveFileResult,
 } from '../utils/fileSaver';
+import { BackupExportResultView } from './BackupExportResultView';
+
+const PROTECTED_SESSION_KEYS = new Set([
+  'isAppAuthenticated',
+  'appCurrentUser',
+  'appUsersList',
+  'app_registered_accounts',
+  'lastLoginEmail',
+  'techno_device_uid',
+]);
 
 interface SettingsBackupModalProps {
   onClose: () => void;
@@ -66,6 +74,7 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = ({ onClos
           if (
             key &&
             !key.startsWith('db_') &&
+            !PROTECTED_SESSION_KEYS.has(key) &&
             key !== 'centerName' &&
             key !== 'centerMobile' &&
             key !== 'notification_templates'
@@ -131,6 +140,11 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = ({ onClos
           XLSX.utils.book_append_sheet(wb, ws, 'قوالب الرسائل');
         }
 
+        if (wb.SheetNames.length === 0) {
+          setExportNotice('لا توجد بيانات إعدادات أو قوالب قابلة للتصدير في العناصر المحددة.');
+          return;
+        }
+
         const { blob, dataUrl } = excelWorkbookToBlobAndDataUrl(wb);
         const fileName = `settings_backup_${dateStr}.xlsx`;
         const mimeType =
@@ -163,14 +177,22 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = ({ onClos
         const content = evt.target?.result;
         if (!content) return;
 
+        const data = new Uint8Array(content as ArrayBuffer);
         let importedData: any = {};
+        let parsedAsJson = false;
 
-        if (file.name.endsWith('.json')) {
-          importedData = JSON.parse(content as string);
-        } else if (file.name.endsWith('.xlsx') || file.name.endsWith('.xls')) {
-          const data = new Uint8Array(content as ArrayBuffer);
+        try {
+          const decoded = new TextDecoder('utf-8').decode(data).trim();
+          if (decoded.startsWith('{') || decoded.startsWith('[')) {
+            importedData = JSON.parse(decoded);
+            parsedAsJson = true;
+          }
+        } catch {
+          parsedAsJson = false;
+        }
+
+        if (!parsedAsJson) {
           const wb = XLSX.read(data, { type: 'array' });
-
           importedData = {};
 
           if (wb.SheetNames.includes('الاعدادات')) {
@@ -193,46 +215,52 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = ({ onClos
             const sName = wb.SheetNames.includes('قوالب الرسائل') ? 'قوالب الرسائل' : 'الرسائل';
             importedData.templates = XLSX.utils.sheet_to_json(wb.Sheets[sName]);
           }
-        } else {
-          setImportNotice({ type: 'error', text: 'صيغة الملف غير مدعومة.' });
-          return;
         }
 
         if (selSettings && importedData.settings) {
           Object.entries(importedData.settings).forEach(([k, v]) => {
-            localStorage.setItem(k, v as string);
+            if (!k || k.startsWith('db_') || PROTECTED_SESSION_KEYS.has(k)) return;
+            if (v !== undefined && v !== null) {
+              localStorage.setItem(k, String(v));
+            }
           });
         }
 
         if (selCenterInfo && importedData.centerInfo) {
           if (importedData.centerInfo.centerName)
-            localStorage.setItem('centerName', importedData.centerInfo.centerName);
+            localStorage.setItem('centerName', String(importedData.centerInfo.centerName));
           if (importedData.centerInfo.centerMobile)
-            localStorage.setItem('centerMobile', importedData.centerInfo.centerMobile);
+            localStorage.setItem('centerMobile', String(importedData.centerInfo.centerMobile));
         }
 
-        if (selTemplates && importedData.templates) {
+        if (selTemplates && Array.isArray(importedData.templates)) {
           const tplsJson = JSON.stringify(importedData.templates);
           localStorage.setItem('db_templates', tplsJson);
           localStorage.setItem('notification_templates', tplsJson);
         }
 
+        try {
+          await dbService.saveAppSettingsBackup();
+        } catch (syncErr) {
+          console.warn('Cloud settings sync after import deferred:', syncErr);
+        }
+
         setImportNotice({
           type: 'ok',
-          text: 'تم استيراد الإعدادات بنجاح! جاري تحديث الواجهة...',
+          text: 'تم استيراد وحفظ الإعدادات بنجاح! جاري تحديث الواجهة...',
         });
         setTimeout(() => window.location.reload(), 600);
       } catch (err) {
         console.error(err);
-        setImportNotice({ type: 'error', text: 'حدث خطأ أثناء استيراد الملف.' });
+        setImportNotice({
+          type: 'error',
+          text: 'تعذر قراءة الملف المحدد. تأكد أنه ملف إعدادات صالح (Excel أو JSON).',
+        });
       }
     };
 
-    if (file.name.endsWith('.json')) {
-      reader.readAsText(file);
-    } else {
-      reader.readAsArrayBuffer(file);
-    }
+    reader.readAsArrayBuffer(file);
+    e.target.value = '';
   };
 
   const getTitle = () => {
@@ -261,67 +289,16 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = ({ onClos
 
         <div className="p-6">
           {exportResult ? (
-            <div className="space-y-5 animate-in fade-in duration-200 text-right">
-              <div className="w-16 h-16 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto">
-                <CheckCircle2 className="w-9 h-9 stroke-[2.2]" />
-              </div>
-              <div className="text-center space-y-1">
-                <h4 className="font-bold text-lg text-gray-800">تم تجهيز وحفظ ملف الإعدادات بنجاح! 💾</h4>
-              </div>
-              <div className="bg-gray-50 p-4 rounded-2xl border border-gray-200 space-y-2 text-xs font-sans">
-                <div className="flex justify-between items-center">
-                  <span className="text-gray-500">اسم الملف:</span>
-                  <span className="font-mono font-bold text-gray-800 dir-ltr text-left">{exportResult.fileName}</span>
-                </div>
-                {exportResult.fileSizeFormatted && (
-                  <div className="flex justify-between items-center">
-                    <span className="text-gray-500">حجم الملف:</span>
-                    <span className="font-bold text-teal-700">{exportResult.fileSizeFormatted}</span>
-                  </div>
-                )}
-              </div>
-              <div className="space-y-2">
-                {(exportResult.url || exportResult.dataUrl) && (
-                  <a
-                    href={exportResult.url || exportResult.dataUrl}
-                    download={exportResult.fileName}
-                    className="w-full py-3.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-2xl transition-all flex justify-center items-center gap-2 shadow-lg shadow-teal-500/25 text-xs"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>تنزيل الملف مباشرة وحفظه على الذاكرة 💾</span>
-                  </a>
-                )}
-                {exportBlob && (
-                  <button
-                    type="button"
-                    onClick={() => shareFile(exportBlob.blob, exportBlob.name, exportBlob.mime, exportResult.textContent)}
-                    className="w-full py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold rounded-xl border border-indigo-200/80 transition-colors flex justify-center items-center gap-2 text-xs"
-                  >
-                    <Share2 className="w-4 h-4" />
-                    <span>📲 حفظ في إدارة ملفات الهاتف / مشاركة</span>
-                  </button>
-                )}
-              </div>
-              <div className="flex gap-2 pt-2 border-t border-gray-100">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExportResult(null);
-                    setMode('export');
-                  }}
-                  className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-xl text-xs transition-colors"
-                >
-                  تصدير نسخة أخرى
-                </button>
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="flex-1 py-3 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-xs transition-colors shadow-sm"
-                >
-                  تم الانتهاء
-                </button>
-              </div>
-            </div>
+            <BackupExportResultView
+              result={exportResult}
+              blobInfo={exportBlob}
+              title="تم تجهيز وحفظ ملف الإعدادات بنجاح! 💾"
+              onExportAgain={() => {
+                setExportResult(null);
+                setMode('export');
+              }}
+              onClose={onClose}
+            />
           ) : mode === 'select' ? (
             <div className="space-y-4">
               <button

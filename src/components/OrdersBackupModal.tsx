@@ -7,8 +7,7 @@ import {
   X,
   AlertTriangle,
   Check,
-  CheckCircle2,
-  Share2,
+  Loader2,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { dbService, LocalStorageDB } from '../lib/firebase';
@@ -16,16 +15,17 @@ import { isContactOrder } from '../types';
 import {
   saveFileToDeviceSync,
   excelWorkbookToBlobAndDataUrl,
-  shareFile,
   SaveFileResult,
 } from '../utils/fileSaver';
+import { repairGarbledContactName } from '../utils/vcfParser';
+import { BackupExportResultView } from './BackupExportResultView';
 
 interface OrdersBackupModalProps {
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess: () => void | Promise<void>;
 }
 
-export const OrdersBackupModal: React.FC<OrdersBackupModalProps> = ({ onClose }) => {
+export const OrdersBackupModal: React.FC<OrdersBackupModalProps> = ({ onClose, onSuccess }) => {
   const [mode, setMode] = useState<'select' | 'export' | 'import' | 'import_preview'>('select');
   const [exportFormat, setExportFormat] = useState<'excel' | 'json'>('excel');
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -36,6 +36,7 @@ export const OrdersBackupModal: React.FC<OrdersBackupModalProps> = ({ onClose })
       .map((o) => ({ ...o, selected: true }))
   );
   const [importOrders, setImportOrders] = useState<any[]>([]);
+  const [isImporting, setIsImporting] = useState(false);
 
   // Export & import states
   const [exportResult, setExportResult] = useState<SaveFileResult | null>(null);
@@ -104,13 +105,17 @@ export const OrdersBackupModal: React.FC<OrdersBackupModalProps> = ({ onClose })
       } else {
         const exportData = ordersToExport.map((o) => ({
           'رقم الطلب': o.id,
-          'اسم العميل': o.customerName,
+          'اسم العميل': repairGarbledContactName(o.customerName) || o.customerName || '',
           'رقم الهاتف': o.customerPhone,
           'نوع الجهاز': o.deviceType,
           'الماركة والموديل': o.brandModel,
           'الرقم التسلسلي': o.serialNumber || '',
           'وصف العطل': o.faultDescription,
           'التكلفة المتوقعة': o.estimatedCost || 0,
+          'الكلف الإضافية': o.extraCost || 0,
+          'سبب الكلفة الإضافية': o.extraCostReason || '',
+          'الدفعة المقدمة': o.advancePayment || 0,
+          'التكلفة الفعلية': o.actualCost !== undefined ? o.actualCost : '',
           'الحالة': o.status,
           'تاريخ التسليم المتوقع': o.expectedDeliveryDate,
           'اسم الفني': o.technician || '',
@@ -129,6 +134,10 @@ export const OrdersBackupModal: React.FC<OrdersBackupModalProps> = ({ onClose })
           { wch: 20 },
           { wch: 15 },
           { wch: 25 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 20 },
+          { wch: 15 },
           { wch: 15 },
           { wch: 15 },
           { wch: 15 },
@@ -171,45 +180,57 @@ export const OrdersBackupModal: React.FC<OrdersBackupModalProps> = ({ onClose })
         const content = evt.target?.result;
         if (!content) return;
 
+        const data = new Uint8Array(content as ArrayBuffer);
         let importedData: any[] = [];
+        let parsedAsJson = false;
 
-        if (file.name.endsWith('.json')) {
-          const parsed = JSON.parse(content as string);
-          importedData = Array.isArray(parsed)
-            ? parsed
-            : Array.isArray(parsed.orders)
-            ? parsed.orders
-            : [];
-        } else if (file.name.endsWith('.xlsx') || file.name.endsWith('.xls')) {
-          const data = new Uint8Array(content as ArrayBuffer);
+        try {
+          const decoded = new TextDecoder('utf-8').decode(data).trim();
+          if (decoded.startsWith('{') || decoded.startsWith('[')) {
+            const parsed = JSON.parse(decoded);
+            importedData = Array.isArray(parsed)
+              ? parsed
+              : Array.isArray(parsed.orders)
+              ? parsed.orders
+              : [];
+            parsedAsJson = true;
+          }
+        } catch {
+          parsedAsJson = false;
+        }
+
+        if (!parsedAsJson) {
           const wb = XLSX.read(data, { type: 'array' });
           const sheetName = wb.SheetNames.includes('السجلات') ? 'السجلات' : wb.SheetNames[0];
           importedData = XLSX.utils.sheet_to_json(wb.Sheets[sheetName]);
-        } else {
-          setImportNotice({
-            type: 'error',
-            text: 'صيغة الملف غير مدعومة. يرجى اختيار ملف Excel أو JSON.',
-          });
-          return;
         }
 
+        const baseTs = Date.now();
         const mappedOrders = importedData
           .map((row: any, idx: number) => ({
-            id: row['رقم الطلب'] || row.id || `IMP-${Date.now()}-${idx}`,
-            customerName: row['اسم العميل'] || row.customerName || '',
-            customerPhone: row['رقم الهاتف'] || row.customerPhone || '',
+            id: row['رقم الطلب'] || row.id || `IMP-${baseTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            customerName: repairGarbledContactName(row['اسم العميل'] || row.customerName || '') || (row['اسم العميل'] || row.customerName || ''),
+            customerPhone: String(row['رقم الهاتف'] || row.customerPhone || '').trim(),
             deviceType: row['نوع الجهاز'] || row.deviceType || 'أخرى',
             brandModel: row['الماركة والموديل'] || row.brandModel || '',
             serialNumber: row['الرقم التسلسلي'] || row.serialNumber || '',
             faultDescription: row['وصف العطل'] || row.faultDescription || '',
             estimatedCost: Number(row['التكلفة المتوقعة'] ?? row.estimatedCost) || 0,
+            extraCost: Number(row['الكلف الإضافية'] ?? row.extraCost) || 0,
+            extraCostReason: row['سبب الكلفة الإضافية'] || row.extraCostReason || '',
+            advancePayment: Number(row['الدفعة المقدمة'] ?? row.advancePayment) || 0,
+            ...(row['التكلفة الفعلية'] !== '' && row['التكلفة الفعلية'] !== undefined
+              ? { actualCost: Number(row['التكلفة الفعلية']) || 0 }
+              : row.actualCost !== undefined
+              ? { actualCost: Number(row.actualCost) || 0 }
+              : {}),
             status: row['الحالة'] || row.status || 'received',
             expectedDeliveryDate:
               row['تاريخ التسليم المتوقع'] || row.expectedDeliveryDate || '',
             technician: row['اسم الفني'] || row.technician || '',
             notes: row['ملاحظات'] || row.notes || '',
-            createdAt: row.createdAt || Date.now(),
-            updatedAt: row.updatedAt || Date.now(),
+            createdAt: row.createdAt || baseTs + idx,
+            updatedAt: row.updatedAt || baseTs + idx,
             statusHistory: row.statusHistory || [],
             selected: true,
           }))
@@ -227,50 +248,47 @@ export const OrdersBackupModal: React.FC<OrdersBackupModalProps> = ({ onClose })
         setMode('import_preview');
       } catch (err) {
         console.error(err);
-        setImportNotice({ type: 'error', text: 'حدث خطأ أثناء قراءة ملف السجلات.' });
+        setImportNotice({
+          type: 'error',
+          text: 'تعذر قراءة الملف المحدد. تأكد أنه ملف سجلات صالح (Excel أو JSON).',
+        });
       }
     };
 
-    if (file.name.endsWith('.json')) {
-      reader.readAsText(file);
-    } else {
-      reader.readAsArrayBuffer(file);
-    }
+    reader.readAsArrayBuffer(file);
+    e.target.value = '';
   };
 
   const handleConfirmImport = async () => {
+    if (isImporting) return;
     setImportNotice(null);
+    const selectedToImport = importOrders.filter((o) => o.selected);
+    if (selectedToImport.length === 0) {
+      setImportNotice({ type: 'error', text: 'يرجى تحديد سجل واحد على الأقل للاستيراد.' });
+      return;
+    }
+
+    setIsImporting(true);
     try {
-      const selectedToImport = importOrders.filter((o) => o.selected);
-      if (selectedToImport.length === 0) {
-        setImportNotice({ type: 'error', text: 'يرجى تحديد سجل واحد على الأقل للاستيراد.' });
-        return;
-      }
-
       const allOrders = await dbService.getOrders();
-
-      const cleanSelected = selectedToImport.map(({ selected, ...clean }) => clean);
-      const newOrdersList = [...allOrders];
-      cleanSelected.forEach((newO) => {
-        const existingIdx = newOrdersList.findIndex((o) => o.id === newO.id);
-        if (existingIdx >= 0) {
-          newOrdersList[existingIdx] = { ...newOrdersList[existingIdx], ...newO };
-        } else {
-          newOrdersList.push(newO);
-        }
+      const existingById = new Map<string, any>(allOrders.map((o: any) => [o.id, o]));
+      const cleanSelected = selectedToImport.map(({ selected, ...clean }) => {
+        const existing = existingById.get(clean.id);
+        return existing ? { ...existing, ...clean } : clean;
       });
 
-      LocalStorageDB.setCollection('orders', newOrdersList);
-      await Promise.all(cleanSelected.map((newO) => dbService.saveOrder(newO)));
+      await dbService.saveOrdersBatch(cleanSelected);
 
       setImportNotice({
         type: 'ok',
-        text: `تم استيراد ${cleanSelected.length} سجل بنجاح! جاري تحديث الواجهة...`,
+        text: `تم استيراد وحفظ ${cleanSelected.length} سجل بنجاح ✓`,
       });
-      setTimeout(() => window.location.reload(), 600);
+      await Promise.resolve(onSuccess());
     } catch (err) {
       console.error(err);
       setImportNotice({ type: 'error', text: 'حدث خطأ أثناء حفظ البيانات المستوردة.' });
+    } finally {
+      setIsImporting(false);
     }
   };
 
@@ -370,67 +388,16 @@ export const OrdersBackupModal: React.FC<OrdersBackupModalProps> = ({ onClose })
 
         <div className="p-6">
           {exportResult ? (
-            <div className="space-y-5 animate-in fade-in duration-200 text-right">
-              <div className="w-16 h-16 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto">
-                <CheckCircle2 className="w-9 h-9 stroke-[2.2]" />
-              </div>
-              <div className="text-center space-y-1">
-                <h4 className="font-bold text-lg text-gray-800">تم تجهيز وحفظ ملف السجلات بنجاح! 💾</h4>
-              </div>
-              <div className="bg-gray-50 p-4 rounded-2xl border border-gray-200 space-y-2 text-xs font-sans">
-                <div className="flex justify-between items-center">
-                  <span className="text-gray-500">اسم الملف:</span>
-                  <span className="font-mono font-bold text-gray-800 dir-ltr text-left">{exportResult.fileName}</span>
-                </div>
-                {exportResult.fileSizeFormatted && (
-                  <div className="flex justify-between items-center">
-                    <span className="text-gray-500">حجم الملف:</span>
-                    <span className="font-bold text-teal-700">{exportResult.fileSizeFormatted}</span>
-                  </div>
-                )}
-              </div>
-              <div className="space-y-2">
-                {(exportResult.url || exportResult.dataUrl) && (
-                  <a
-                    href={exportResult.url || exportResult.dataUrl}
-                    download={exportResult.fileName}
-                    className="w-full py-3.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-2xl transition-all flex justify-center items-center gap-2 shadow-lg shadow-teal-500/25 text-xs"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>تنزيل الملف مباشرة وحفظه على الذاكرة 💾</span>
-                  </a>
-                )}
-                {exportBlob && (
-                  <button
-                    type="button"
-                    onClick={() => shareFile(exportBlob.blob, exportBlob.name, exportBlob.mime, exportResult.textContent)}
-                    className="w-full py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold rounded-xl border border-indigo-200/80 transition-colors flex justify-center items-center gap-2 text-xs"
-                  >
-                    <Share2 className="w-4 h-4" />
-                    <span>📲 حفظ في إدارة ملفات الهاتف / مشاركة</span>
-                  </button>
-                )}
-              </div>
-              <div className="flex gap-2 pt-2 border-t border-gray-100">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExportResult(null);
-                    setMode('export');
-                  }}
-                  className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-xl text-xs transition-colors"
-                >
-                  تصدير نسخة أخرى
-                </button>
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="flex-1 py-3 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-xs transition-colors shadow-sm"
-                >
-                  تم الانتهاء
-                </button>
-              </div>
-            </div>
+            <BackupExportResultView
+              result={exportResult}
+              blobInfo={exportBlob}
+              title="تم تجهيز وحفظ ملف السجلات بنجاح! 💾"
+              onExportAgain={() => {
+                setExportResult(null);
+                setMode('export');
+              }}
+              onClose={onClose}
+            />
           ) : mode === 'select' ? (
             <div className="space-y-4">
               <button
@@ -594,17 +561,30 @@ export const OrdersBackupModal: React.FC<OrdersBackupModalProps> = ({ onClose })
 
               <div className="flex gap-3 pt-4 border-t border-gray-100">
                 <button
+                  type="button"
+                  disabled={isImporting}
                   onClick={() => setMode('import')}
-                  className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-xl transition-colors text-xs"
+                  className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 disabled:opacity-50 text-gray-700 font-bold rounded-xl transition-colors text-xs"
                 >
                   رجوع
                 </button>
                 <button
+                  type="button"
+                  disabled={isImporting}
                   onClick={handleConfirmImport}
-                  className="flex-[2] py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl transition-colors flex justify-center items-center gap-2 shadow-lg shadow-indigo-500/30 text-xs"
+                  className="flex-[2] py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold rounded-xl transition-colors flex justify-center items-center gap-2 shadow-lg shadow-indigo-500/30 text-xs"
                 >
-                  <Upload className="w-4 h-4" />
-                  استيراد المحدد ({importOrders.filter((o) => o.selected).length})
+                  {isImporting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      جاري الحفظ...
+                    </>
+                  ) : (
+                    <>
+                      <Upload className="w-4 h-4" />
+                      استيراد المحدد ({importOrders.filter((o) => o.selected).length})
+                    </>
+                  )}
                 </button>
               </div>
             </div>

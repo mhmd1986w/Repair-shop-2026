@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useDeferredValue } from 'react';
 import { MaintenanceOrder, DeviceStatus, NotificationTemplate, AppUser, isContactOrder, MaintenancePhoto, CustomerProfile, CustomNotificationVariable, StatusHistorySnapshot } from '../types';
 import { QRCodeGenerator } from './QRCodeGenerator';
 import { BarcodeGenerator } from './BarcodeGenerator';
@@ -8,6 +8,7 @@ import { PreNotificationModal } from './PreNotificationModal';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { MaintenanceMediaGallery } from './MaintenanceMediaGallery';
 import { StatusSnapshotBadges } from './StatusSnapshotBadges';
+import { repairGarbledContactName } from '../utils/vcfParser';
 import { 
   Search, 
   Filter, 
@@ -61,7 +62,7 @@ import {
   renderPrintableBarcodeSvg
 } from '../utils/barcode';
 import { renderAlphanumericQrSvg } from '../utils/qrAlphanumeric';
-import { buildOrderCustomerQrPayload, isScannedQrOrUrlPayload, normalizeCustomerNameKey, phonesMatch, resolveScannedOrderId } from '../utils/customerBarcode';
+import { buildOrderCustomerQrPayload, isScannedQrOrUrlPayload, normalizeCustomerNameKey, normalizeCustomerPhone, phonesMatch, resolveScannedOrderId } from '../utils/customerBarcode';
 import { PrintFormatToolbar } from './PrintFormatToolbar';
 import { PrintFormatConfig, getStoredReceiptFormat, getStoredLabelFormat, ARABIC_FONTS, RECEIPT_FONT_SIZES, LABEL_FONT_SIZES } from '../utils/printFormatting';
 import {
@@ -88,7 +89,7 @@ import {
   getReceiptAlignmentClass
 } from '../utils/receiptDesigner';
 import { ReceiptDesigner } from './ReceiptDesigner';
-import { formatNotification, getWhatsAppLink, openWhatsAppDirectly, getWhatsAppWebLink, getWhatsAppNativeLink, buildStatusHistorySnapshot, getOrderFinancials, getStatusArabicLabel, sanitizeCustomVariables } from '../lib/notifications';
+import { formatNotification, getWhatsAppLink, openWhatsAppDirectly, openSmsDirectly, getWhatsAppWebLink, getWhatsAppNativeLink, buildStatusHistorySnapshot, getOrderFinancials, getStatusArabicLabel, sanitizeCustomVariables } from '../lib/notifications';
 import { printPureContent, printHtmlViaIframe } from '../lib/printUtils';
 import { checkMicrophonePermission, requestMicrophonePermission } from '../utils/microphonePermissions';
 import { buildTrackingUrl } from '../utils/appDomain';
@@ -907,41 +908,64 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [formCustomerId, setFormCustomerId] = useState<string>('');
   const [formCustomerBarcode, setFormCustomerBarcode] = useState<string>('');
 
-  // Unified customer autocomplete database combining persistent CustomerProfiles & order history
+  // Unified customer autocomplete database combining persistent CustomerProfiles & order history in O(N)
   const uniqueCustomers = useMemo(() => {
     const list: { id?: string; customerBarcode?: string; name: string; phone: string }[] = [];
-    const seenKeys = new Set<string>();
+    const seenPhones = new Set<string>();
+    const seenNames = new Set<string>();
+
+    const markPhone = (phone: string) => {
+      const norm = normalizeCustomerPhone(phone);
+      if (!norm) return;
+      seenPhones.add(norm);
+      if (norm.length >= 9) seenPhones.add(norm.slice(-9));
+      if (norm.length >= 8) seenPhones.add(norm.slice(-8));
+    };
+
+    const hasPhone = (phone: string) => {
+      const norm = normalizeCustomerPhone(phone);
+      if (!norm) return false;
+      return (
+        seenPhones.has(norm) ||
+        (norm.length >= 9 && seenPhones.has(norm.slice(-9))) ||
+        (norm.length >= 8 && seenPhones.has(norm.slice(-8)))
+      );
+    };
 
     customers.forEach((c) => {
-      const key = c.phone?.trim() || c.name?.trim();
-      if (key) seenKeys.add(key);
+      const cleanName = repairGarbledContactName(c.name) || (c.name || '').trim();
+      const phone = (c.phone || '').trim();
+      if (phone) {
+        markPhone(phone);
+      } else if (cleanName) {
+        seenNames.add(normalizeCustomerNameKey(cleanName));
+      }
       list.push({
         id: c.id,
         customerBarcode: c.customerBarcode,
-        name: c.name,
+        name: cleanName,
         phone: c.phone,
       });
     });
 
     orders.forEach((o) => {
       const p = (o.customerPhone || '').trim();
-      const n = (o.customerName || '').trim();
-      const key = p || n;
-      if (!key) return;
-      const alreadyExists = list.some(
-        (item) =>
-          (p && phonesMatch(item.phone, p)) ||
-          (!p && normalizeCustomerNameKey(item.name) === normalizeCustomerNameKey(n))
-      );
-      if (!alreadyExists && !seenKeys.has(key)) {
-        seenKeys.add(key);
-        list.push({
-          id: o.customerId,
-          customerBarcode: o.customerBarcode,
-          name: n,
-          phone: p,
-        });
+      const n = repairGarbledContactName(o.customerName) || (o.customerName || '').trim();
+      if (!p && !n) return;
+      if (p) {
+        if (hasPhone(p)) return;
+        markPhone(p);
+      } else {
+        const nameKey = normalizeCustomerNameKey(n);
+        if (!nameKey || seenNames.has(nameKey)) return;
+        seenNames.add(nameKey);
       }
+      list.push({
+        id: o.customerId,
+        customerBarcode: o.customerBarcode,
+        name: n,
+        phone: p,
+      });
     });
 
     return list;
@@ -1514,37 +1538,54 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     });
   };
 
-  // Filters calculation
-  const filteredOrders = orders.filter(order => {
-    if (isContactOrder(order)) return false; // Exclude contacts from the maintenance list
-    const q = searchTerm.trim().toLowerCase();
-    const matchesSearch =
-      !q ||
-      (order.customerName || '').toLowerCase().includes(q) ||
-      (order.customerPhone || '').toLowerCase().includes(q) ||
-      phonesMatch(order.customerPhone, searchTerm) ||
-      (order.id || '').toLowerCase().includes(q) ||
-      (order.brandModel || '').toLowerCase().includes(q) ||
-      (order.serialNumber && order.serialNumber.toLowerCase().includes(q)) ||
-      (order.customerBarcode && order.customerBarcode.toLowerCase().includes(q)) ||
-      (order.deviceBarcode && order.deviceBarcode.toLowerCase().includes(q)) ||
-      (order.customerId && order.customerId.toLowerCase().includes(q));
+  const deferredSearchTerm = useDeferredValue(searchTerm);
+  const [visibleOrdersCount, setVisibleOrdersCount] = useState(40);
 
-    const matchesStatus = statusFilter === 'all' || order.status === statusFilter;
-    const matchesDevice = deviceFilter === 'all' || order.deviceType === deviceFilter;
+  useEffect(() => {
+    setVisibleOrdersCount(40);
+  }, [deferredSearchTerm, statusFilter, deviceFilter, viewType]);
 
-    let matchesViewType = true;
-    if (viewType === 'active') {
-      matchesViewType = order.status !== DeviceStatus.DELIVERED && order.status !== DeviceStatus.UNREPAIRABLE;
-    } else if (viewType === 'completed') {
-      matchesViewType = order.status === DeviceStatus.DELIVERED || order.status === DeviceStatus.UNREPAIRABLE;
-    }
+  // Filters calculation (memoized to avoid recomputing on every state update)
+  const filteredOrders = useMemo(() => {
+    const q = deferredSearchTerm.trim().toLowerCase();
+    return orders.filter(order => {
+      if (isContactOrder(order)) return false; // Exclude contacts from the maintenance list
+      const matchesSearch =
+        !q ||
+        (order.customerName || '').toLowerCase().includes(q) ||
+        (order.customerPhone || '').toLowerCase().includes(q) ||
+        phonesMatch(order.customerPhone, deferredSearchTerm) ||
+        (order.id || '').toLowerCase().includes(q) ||
+        (order.brandModel || '').toLowerCase().includes(q) ||
+        (order.serialNumber && order.serialNumber.toLowerCase().includes(q)) ||
+        (order.customerBarcode && order.customerBarcode.toLowerCase().includes(q)) ||
+        (order.deviceBarcode && order.deviceBarcode.toLowerCase().includes(q)) ||
+        (order.customerId && order.customerId.toLowerCase().includes(q));
 
-    return matchesSearch && matchesStatus && matchesDevice && matchesViewType;
-  });
+      const matchesStatus = statusFilter === 'all' || order.status === statusFilter;
+      const matchesDevice = deviceFilter === 'all' || order.deviceType === deviceFilter;
+
+      let matchesViewType = true;
+      if (viewType === 'active') {
+        matchesViewType = order.status !== DeviceStatus.DELIVERED && order.status !== DeviceStatus.UNREPAIRABLE;
+      } else if (viewType === 'completed') {
+        matchesViewType = order.status === DeviceStatus.DELIVERED || order.status === DeviceStatus.UNREPAIRABLE;
+      }
+
+      return matchesSearch && matchesStatus && matchesDevice && matchesViewType;
+    });
+  }, [orders, deferredSearchTerm, statusFilter, deviceFilter, viewType]);
+
+  const visibleOrders = useMemo(
+    () => filteredOrders.slice(0, visibleOrdersCount),
+    [filteredOrders, visibleOrdersCount]
+  );
 
   // Extract unique device types for dropdown filters
-  const uniqueDevices = Array.from(new Set(orders.filter(o => !isContactOrder(o)).map(o => o.deviceType)));
+  const uniqueDevices = useMemo(
+    () => Array.from(new Set(orders.filter(o => !isContactOrder(o)).map(o => o.deviceType))),
+    [orders]
+  );
 
   const getStatusBadge = (status: DeviceStatus) => {
     switch (status) {
@@ -1726,6 +1767,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       {getOrderFinancials(selectedOrder, currencyName).totalCost} {selectedOrder.currency || currencyName}
                     </span>
                   </div>
+                  {(selectedOrder.advancePayment || 0) > 0 && (
+                    <div className="flex justify-between items-center text-teal-900 font-bold text-xs">
+                      <span>المتبقي:</span>
+                      <strong className="font-extrabold">
+                        {getOrderFinancials(selectedOrder, currencyName).remainingCost} {selectedOrder.currency || currencyName}
+                      </strong>
+                    </div>
+                  )}
                   {selectedOrder.waitingPartsDetails && (
                     <div className="flex justify-between items-start gap-2 text-sky-900 bg-sky-50 px-2 py-1.5 rounded-lg border border-sky-200">
                       <span className="shrink-0 font-bold">انتظار القطع:</span>
@@ -2043,7 +2092,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-50 font-sans text-xs text-gray-700">
-                  {filteredOrders.map((order) => (
+                  {visibleOrders.map((order) => (
                     <tr 
                       key={order.id} 
                       onClick={() => setSelectedOrder(selectedOrder?.id === order.id ? null : order)}
@@ -2100,7 +2149,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             
             {/* Mobile Cards View */}
             <div className="md:hidden divide-y divide-gray-100">
-              {filteredOrders.map((order) => (
+              {visibleOrders.map((order) => (
                 <div 
                   key={order.id} 
                   onClick={() => setSelectedOrder(selectedOrder?.id === order.id ? null : order)}
@@ -2179,6 +2228,18 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 </div>
               ))}
             </div>
+
+            {visibleOrdersCount < filteredOrders.length && (
+              <div className="p-4 border-t border-gray-100 flex justify-center bg-gray-50/40">
+                <button
+                  type="button"
+                  onClick={() => setVisibleOrdersCount((prev) => prev + 50)}
+                  className="px-6 py-2.5 bg-white hover:bg-teal-50 text-teal-700 border border-teal-200 rounded-xl text-xs font-sans font-extrabold transition-colors cursor-pointer"
+                >
+                  عرض المزيد ({filteredOrders.length - visibleOrdersCount} متبقي — عرض {visibleOrders.length} من {filteredOrders.length})
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -3096,31 +3157,48 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           </div>
                         )}
 
-                        {el.id === 'cost_info' && (
-                          <div 
-                            className="w-fit max-w-full min-w-0 bg-emerald-50/50 px-3 py-2 rounded-xl border border-emerald-200/70 space-y-1 text-right font-sans leading-tight"
-                            style={{
-                              fontSize: getResponsiveReceiptFontSize(el.fontSize, 12, activePaperSize),
-                              fontWeight: el.bold ? 800 : undefined,
-                              textAlign: el.textAlign || 'right'
-                            }}
-                          >
-                            <div className="flex flex-wrap justify-between items-baseline text-[1em] gap-x-2.5 gap-y-0.5">
-                              <span className="text-gray-500 font-bold shrink-0">التكلفة التقديرية:</span>
-                              <strong className="text-gray-900 font-black tabular-nums text-[1.05em] break-words">{showCustomerTicket.estimatedCost || 0} {showCustomerTicket.currency || currencyName}</strong>
+                        {el.id === 'cost_info' && (() => {
+                          const ticketFin = getOrderFinancials(showCustomerTicket, currencyName);
+                          return (
+                            <div 
+                              className="w-fit max-w-full min-w-0 bg-emerald-50/50 px-3 py-2 rounded-xl border border-emerald-200/70 space-y-1 text-right font-sans leading-tight"
+                              style={{
+                                fontSize: getResponsiveReceiptFontSize(el.fontSize, 12, activePaperSize),
+                                fontWeight: el.bold ? 800 : undefined,
+                                textAlign: el.textAlign || 'right'
+                              }}
+                            >
+                              <div className="flex flex-wrap justify-between items-baseline text-[1em] gap-x-2.5 gap-y-0.5">
+                                <span className="text-gray-500 font-bold shrink-0">
+                                  {ticketFin.extraCost > 0 || showCustomerTicket.actualCost !== undefined ? 'التكلفة الإجمالية:' : 'التكلفة التقديرية:'}
+                                </span>
+                                <strong className="text-gray-900 font-black tabular-nums text-[1.05em] break-words">
+                                  {ticketFin.totalCost} {ticketFin.currency}
+                                </strong>
+                              </div>
+                              {ticketFin.extraCost > 0 && (
+                                <div className="flex flex-wrap justify-between items-baseline text-[0.88em] gap-x-2.5 gap-y-0.5 text-amber-800">
+                                  <span className="font-bold shrink-0">شامل كلف إضافية:</span>
+                                  <strong className="font-extrabold tabular-nums break-words">
+                                    {ticketFin.extraCost} {ticketFin.currency}
+                                  </strong>
+                                </div>
+                              )}
+                              <div className="flex flex-wrap justify-between items-baseline text-[0.92em] gap-x-2.5 gap-y-0.5">
+                                <span className="text-gray-500 font-bold shrink-0">الدفعة المقدمة:</span>
+                                <strong className="text-emerald-700 font-extrabold tabular-nums break-words">
+                                  {ticketFin.advancePayment} {ticketFin.currency}
+                                </strong>
+                              </div>
+                              <div className="flex flex-wrap justify-between items-baseline text-[1em] border-t border-emerald-200/60 pt-1 gap-x-2.5 gap-y-0.5">
+                                <span className="text-teal-900 font-bold shrink-0">المتبقي عند الاستلام:</span>
+                                <strong className="text-teal-800 font-black tabular-nums text-[1.05em] break-words">
+                                  {ticketFin.remainingCost} {ticketFin.currency}
+                                </strong>
+                              </div>
                             </div>
-                            <div className="flex flex-wrap justify-between items-baseline text-[0.92em] gap-x-2.5 gap-y-0.5">
-                              <span className="text-gray-500 font-bold shrink-0">الدفعة المقدمة:</span>
-                              <strong className="text-emerald-700 font-extrabold tabular-nums break-words">{showCustomerTicket.advancePayment || 0} {showCustomerTicket.currency || currencyName}</strong>
-                            </div>
-                            <div className="flex flex-wrap justify-between items-baseline text-[1em] border-t border-emerald-200/60 pt-1 gap-x-2.5 gap-y-0.5">
-                              <span className="text-teal-900 font-bold shrink-0">المتبقي عند الاستلام:</span>
-                              <strong className="text-teal-800 font-black tabular-nums text-[1.05em] break-words">
-                                {Math.max(0, (showCustomerTicket.estimatedCost || 0) - (showCustomerTicket.advancePayment || 0))} {showCustomerTicket.currency || currencyName}
-                              </strong>
-                            </div>
-                          </div>
-                        )}
+                          );
+                        })()}
 
                         {el.id === 'barcode_section' && (
                           <div 
@@ -3995,7 +4073,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   `رسالة SMS مسار الصيانة (${getStatusArabicLabel(updatedOrder.status)})`,
                   latestSnapshot
                 );
-                window.open(`sms:${updatedOrder.customerPhone}?body=${encodeURIComponent(finalMessage)}`, '_blank');
+                openSmsDirectly(updatedOrder.customerPhone, finalMessage);
               }
             }
           }}

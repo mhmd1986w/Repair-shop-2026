@@ -70,7 +70,10 @@ export async function authenticateBiometrics() {
 }
 
 export async function pickContact() {
-  if ('contacts' in navigator && 'ContactsManager' in window) {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  const isWebView = /;\s*wv\)/i.test(ua) || (/Android/i.test(ua) && /Version\/\d+\.\d+/i.test(ua));
+
+  if (!isWebView && 'contacts' in navigator && 'ContactsManager' in window && typeof (navigator as any).contacts?.select === 'function') {
     try {
       const props = ['name', 'tel'];
       const opts = { multiple: false };
@@ -84,10 +87,18 @@ export async function pickContact() {
       }
     } catch (ex: any) {
       console.warn("Contact picking failed:", ex);
-      throw new Error("لم يتم منح صلاحية الوصول لجهات الاتصال");
+      const raw = String(ex?.message || '').toLowerCase();
+      if (
+        ex?.name === 'InvalidStateError' ||
+        ex?.name === 'SecurityError' ||
+        raw.includes('contact selector')
+      ) {
+        throw new Error("هذه البيئة لا تدعم فتح محدد جهات الاتصال مباشرة؛ يمكنك استيراد الأسماء عبر ملف VCF أو Excel.");
+      }
+      throw new Error("لم يتم اختيار جهة اتصال أو تم إلغاء العملية.");
     }
   } else {
-    throw new Error("متصفحك لا يدعم قراءة جهات الاتصال بشكل مباشر");
+    throw new Error("قراءة جهات الاتصال المباشرة غير مدعومة في هذا العرض؛ يمكنك استيراد الأسماء عبر ملف VCF أو Excel.");
   }
   return null;
 }

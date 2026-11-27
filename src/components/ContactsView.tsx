@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useDeferredValue } from 'react';
 import {
   MaintenanceOrder,
   DeviceStatus,
@@ -21,7 +21,6 @@ import {
   Copy,
   Check,
   Camera,
-  RefreshCw,
 } from 'lucide-react';
 import { openWhatsAppDirectly } from '../lib/notifications';
 import { QRCodeGenerator } from './QRCodeGenerator';
@@ -33,10 +32,15 @@ import {
   generateUniqueCustomerBarcode,
   isScannedQrOrUrlPayload,
   normalizeCustomerNameKey,
+  normalizeCustomerPhone,
   phonesMatch,
   resolveScannedOrderId,
   sanitizeCustomCustomerBarcode,
 } from '../utils/customerBarcode';
+import {
+  isUnclearContactName,
+  repairGarbledContactName,
+} from '../utils/vcfParser';
 
 interface ContactsViewProps {
   customers?: CustomerProfile[];
@@ -116,21 +120,40 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     }
   }, [showAddModal]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Build unified list combining CustomerProfile records and all associated MaintenanceOrders
-  const mergedCustomers = useMemo(() => {
+  const deferredSearchTerm = useDeferredValue(searchTerm);
+  const [visibleCount, setVisibleCount] = useState(24);
+
+  useEffect(() => {
+    setVisibleCount(24);
+  }, [deferredSearchTerm]);
+
+  // Build unified list combining CustomerProfile records and all associated MaintenanceOrders in O(N)
+  const allMergedCustomers = useMemo(() => {
     const itemsMap = new Map<string, MergedCustomerItem>();
-    const profileById = new Map<string, CustomerProfile>();
     const profileByBarcode = new Map<string, CustomerProfile>();
+    const profileByPhone = new Map<string, CustomerProfile>();
+    const profileByName = new Map<string, CustomerProfile>();
 
     customers.forEach((c) => {
-      profileById.set(c.id, c);
       if (c.customerBarcode) {
         profileByBarcode.set(c.customerBarcode.toUpperCase(), c);
       }
+      const normPhone = normalizeCustomerPhone(c.phone);
+      if (normPhone) {
+        const suffix9 = normPhone.length >= 9 ? normPhone.slice(-9) : normPhone;
+        if (!profileByPhone.has(suffix9)) profileByPhone.set(suffix9, c);
+        if (!profileByPhone.has(normPhone)) profileByPhone.set(normPhone, c);
+      }
+      const cleanName = repairGarbledContactName(c.name) || c.name;
+      const nameKey = normalizeCustomerNameKey(cleanName);
+      if (nameKey && !profileByName.has(nameKey)) {
+        profileByName.set(nameKey, c);
+      }
+
       itemsMap.set(c.id, {
         id: c.id,
         profile: c,
-        name: c.name,
+        name: cleanName,
         phone: c.phone,
         customerBarcode: c.customerBarcode,
         notes: c.notes,
@@ -150,14 +173,19 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       ) {
         targetKey = profileByBarcode.get(order.customerBarcode.toUpperCase())!.id;
       } else {
-        const foundProfile = customers.find(
-          (c) =>
-            (c.phone && phonesMatch(c.phone, order.customerPhone)) ||
-            (!c.phone &&
-              normalizeCustomerNameKey(c.name) === normalizeCustomerNameKey(order.customerName))
-        );
-        if (foundProfile) {
-          targetKey = foundProfile.id;
+        const normOrderPhone = normalizeCustomerPhone(order.customerPhone);
+        const suffix9 = normOrderPhone.length >= 9 ? normOrderPhone.slice(-9) : normOrderPhone;
+        const phoneMatch =
+          (suffix9 && profileByPhone.get(suffix9)) ||
+          (normOrderPhone && profileByPhone.get(normOrderPhone));
+        if (phoneMatch) {
+          targetKey = phoneMatch.id;
+        } else if (!normOrderPhone) {
+          const orderNameKey = normalizeCustomerNameKey(repairGarbledContactName(order.customerName));
+          const nameMatch = orderNameKey ? profileByName.get(orderNameKey) : undefined;
+          if (nameMatch) {
+            targetKey = nameMatch.id;
+          }
         }
       }
 
@@ -165,10 +193,11 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         targetKey = (order.customerPhone || '').trim() || (order.customerName || '').trim();
         if (!targetKey) return;
         if (!itemsMap.has(targetKey)) {
+          const decodedOrderName = repairGarbledContactName(order.customerName);
           itemsMap.set(targetKey, {
             id: targetKey,
             profile: null,
-            name: order.customerName || 'بدون اسم',
+            name: decodedOrderName || order.customerName || 'بدون اسم',
             phone: order.customerPhone || '',
             customerBarcode: order.customerBarcode || '',
             totalDevices: 0,
@@ -179,6 +208,14 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       }
 
       const item = itemsMap.get(targetKey)!;
+      const decodedOrderName = repairGarbledContactName(order.customerName);
+      if (
+        decodedOrderName &&
+        isUnclearContactName(item.name, item.phone) &&
+        !isUnclearContactName(decodedOrderName, item.phone || order.customerPhone)
+      ) {
+        item.name = decodedOrderName;
+      }
       if (!isContactOrder(order)) {
         item.totalDevices += 1;
       }
@@ -189,18 +226,24 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       }
     });
 
-    const q = searchTerm.trim().toLowerCase();
-    return Array.from(itemsMap.values())
-      .filter((c) => {
-        if (!q) return true;
-        return (
-          (c.name || '').toLowerCase().includes(q) ||
-          (c.phone || '').toLowerCase().includes(q) ||
-          c.orders.some((o) => (o.id || '').toLowerCase().includes(q))
-        );
-      })
-      .sort((a, b) => b.latestOrderDate - a.latestOrderDate);
-  }, [customers, orders, searchTerm]);
+    return Array.from(itemsMap.values()).sort((a, b) => b.latestOrderDate - a.latestOrderDate);
+  }, [customers, orders]);
+
+  const mergedCustomers = useMemo(() => {
+    const q = deferredSearchTerm.trim().toLowerCase();
+    if (!q) return allMergedCustomers;
+    return allMergedCustomers.filter(
+      (c) =>
+        (c.name || '').toLowerCase().includes(q) ||
+        (c.phone || '').toLowerCase().includes(q) ||
+        c.orders.some((o) => (o.id || '').toLowerCase().includes(q))
+    );
+  }, [allMergedCustomers, deferredSearchTerm]);
+
+  const visibleCustomers = useMemo(
+    () => mergedCustomers.slice(0, visibleCount),
+    [mergedCustomers, visibleCount]
+  );
 
   const handleCopyBarcode = async (id: string, code: string) => {
     if (!code) return;
@@ -512,8 +555,9 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
           <p className="font-sans text-sm font-bold text-gray-700">لا يوجد زبائن مطابقين للبحث</p>
         </div>
       ) : (
+        <>
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {mergedCustomers.map((cust) => (
+          {visibleCustomers.map((cust) => (
             <div
               key={cust.id}
               className="bg-white p-4 rounded-3xl border border-gray-100 hover:border-indigo-200 transition-colors flex flex-col justify-between"
@@ -677,6 +721,18 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             </div>
           ))}
         </div>
+        {visibleCount < mergedCustomers.length && (
+          <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-4">
+            <button
+              type="button"
+              onClick={() => setVisibleCount((prev) => prev + 36)}
+              className="px-6 py-2.5 bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-2xl text-xs font-sans font-extrabold transition-colors cursor-pointer"
+            >
+              عرض المزيد ({mergedCustomers.length - visibleCount} متبقي — عرض {visibleCustomers.length} من {mergedCustomers.length})
+            </button>
+          </div>
+        )}
+        </>
       )}
 
       {/* Add Customer Modal */}

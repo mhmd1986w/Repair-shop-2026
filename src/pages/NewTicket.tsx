@@ -120,7 +120,9 @@ export function NewTicket() {
         <div className="space-y-4">
           <div className="flex justify-between items-center border-b pb-2">
             <h3 className="font-semibold text-gray-700">بيانات العميل</h3>
-            {('contacts' in navigator && 'ContactsManager' in window) && (
+            {('contacts' in navigator &&
+              'ContactsManager' in window &&
+              !/;\s*wv\)/i.test(navigator.userAgent || '')) && (
               <button 
                 type="button" 
                 onClick={handleImportContact}

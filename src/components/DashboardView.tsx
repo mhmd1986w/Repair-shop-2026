@@ -58,19 +58,36 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return (rawOrders || []).filter(o => o && !isContactOrder(o));
   }, [rawOrders]);
   
-  // Compute counts
-  const totalOrders = orders.length;
-  const underMaintenance = orders.filter(
-    o => o.status === DeviceStatus.RECEIVED || 
-         o.status === DeviceStatus.DIAGNOSING || 
-         o.status === DeviceStatus.REPAIRING ||
-         o.status === DeviceStatus.PENDING
-  ).length;
-  const readyForDelivery = orders.filter(o => o.status === DeviceStatus.READY).length;
-  const delivered = orders.filter(o => o.status === DeviceStatus.DELIVERED).length;
-  const unrepairable = orders.filter(o => o.status === DeviceStatus.UNREPAIRABLE).length;
-
-
+  // Compute counts (memoized)
+  const { totalOrders, underMaintenance, readyForDelivery, delivered, unrepairable } = React.useMemo(() => {
+    let under = 0;
+    let ready = 0;
+    let deliv = 0;
+    let unrep = 0;
+    for (const o of orders) {
+      if (
+        o.status === DeviceStatus.RECEIVED ||
+        o.status === DeviceStatus.DIAGNOSING ||
+        o.status === DeviceStatus.REPAIRING ||
+        o.status === DeviceStatus.PENDING
+      ) {
+        under++;
+      } else if (o.status === DeviceStatus.READY) {
+        ready++;
+      } else if (o.status === DeviceStatus.DELIVERED) {
+        deliv++;
+      } else if (o.status === DeviceStatus.UNREPAIRABLE) {
+        unrep++;
+      }
+    }
+    return {
+      totalOrders: orders.length,
+      underMaintenance: under,
+      readyForDelivery: ready,
+      delivered: deliv,
+      unrepairable: unrep,
+    };
+  }, [orders]);
 
   const getStatusLabel = (status: DeviceStatus) => {
     switch (status) {
@@ -113,10 +130,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return `${y}-${m}-${day}`;
   };
 
-  // Determine delivery reminders
-  // Filter devices that are not yet delivered/unrepairable and whose expected delivery date is near
-  // Near = expected delivery date is today or in the past (overdue), or tomorrow
-  const getDeliveryReminders = () => {
+  // Determine delivery reminders (memoized)
+  const reminders = React.useMemo(() => {
     const tomorrowDate = new Date();
     tomorrowDate.setDate(tomorrowDate.getDate() + 1);
     const tomorrowStr = getLocalDateStr(tomorrowDate);
@@ -129,9 +144,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       if (!expDate) return false;
       return expDate <= tomorrowStr; // Today, tomorrow, or overdue
     }).sort((a, b) => (a.expectedDeliveryDate || '').localeCompare(b.expectedDeliveryDate || ''));
-  };
-
-  const reminders = getDeliveryReminders();
+  }, [orders]);
 
   // Helper to render date alert level
   const getDateBadge = (dateStr: string) => {

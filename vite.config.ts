@@ -10,6 +10,28 @@ export default defineConfig(() => {
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
+      dedupe: ['react', 'react-dom'],
+    },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'motion/react',
+        'lucide-react',
+        'firebase/app',
+        'firebase/auth',
+        'firebase/firestore',
+        'html-to-image',
+        'jspdf',
+        'jsbarcode',
+        'qrcode',
+        'xlsx',
+        'canvas-confetti',
+        'html5-qrcode/third_party/zxing-js.umd',
+      ],
     },
     server: {
       port: 3000,

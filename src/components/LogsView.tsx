@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useDeferredValue } from 'react';
 import { Search, Calendar, Sliders, X, FileText, Smartphone, LayoutDashboard, Clock } from 'lucide-react';
 import { NotificationLog } from '../types';
 import { StatusSnapshotBadges } from './StatusSnapshotBadges';
@@ -21,39 +21,44 @@ export const LogsView: React.FC<LogsViewProps> = ({ notificationLogs, onViewCust
     }
   }, [selectedLog]);
 
-  const filteredLogs = notificationLogs.filter(log => {
-    if (logSearchName) {
-      const term = logSearchName.toLowerCase().trim();
-      const matchesName = log.customerName?.toLowerCase().includes(term);
-      const matchesOrderId = log.orderId?.toLowerCase().includes(term);
-      const matchesPhone = log.customerPhone?.includes(term);
-      if (!matchesName && !matchesOrderId && !matchesPhone) {
+  const deferredLogSearchName = useDeferredValue(logSearchName);
+  const [visibleLogsCount, setVisibleLogsCount] = useState(40);
+
+  useEffect(() => {
+    setVisibleLogsCount(40);
+  }, [deferredLogSearchName, logSearchType, logSearchStartDate, logSearchEndDate]);
+
+  const filteredLogs = useMemo(() => {
+    const term = deferredLogSearchName.toLowerCase().trim();
+    const startTs = logSearchStartDate ? new Date(logSearchStartDate).setHours(0, 0, 0, 0) : null;
+    const endTs = logSearchEndDate ? new Date(logSearchEndDate).setHours(23, 59, 59, 999) : null;
+
+    return notificationLogs.filter(log => {
+      if (term) {
+        const matchesName = log.customerName?.toLowerCase().includes(term);
+        const matchesOrderId = log.orderId?.toLowerCase().includes(term);
+        const matchesPhone = log.customerPhone?.includes(term);
+        if (!matchesName && !matchesOrderId && !matchesPhone) {
+          return false;
+        }
+      }
+      if (logSearchType !== 'all' && log.type !== logSearchType) {
         return false;
       }
-    }
-    if (logSearchType !== 'all') {
-      if (log.type !== logSearchType) {
+      if (startTs !== null && new Date(log.timestamp).getTime() < startTs) {
         return false;
       }
-    }
-    if (logSearchStartDate) {
-      const startDate = new Date(logSearchStartDate);
-      startDate.setHours(0, 0, 0, 0);
-      const logDate = new Date(log.timestamp);
-      if (logDate < startDate) {
+      if (endTs !== null && new Date(log.timestamp).getTime() > endTs) {
         return false;
       }
-    }
-    if (logSearchEndDate) {
-      const endDate = new Date(logSearchEndDate);
-      endDate.setHours(23, 59, 59, 999);
-      const logDate = new Date(log.timestamp);
-      if (logDate > endDate) {
-        return false;
-      }
-    }
-    return true;
-  });
+      return true;
+    });
+  }, [notificationLogs, deferredLogSearchName, logSearchType, logSearchStartDate, logSearchEndDate]);
+
+  const visibleLogs = useMemo(
+    () => filteredLogs.slice(0, visibleLogsCount),
+    [filteredLogs, visibleLogsCount]
+  );
 
   const hasActiveFilters = logSearchName || logSearchType !== 'all' || logSearchStartDate || logSearchEndDate;
 
@@ -175,7 +180,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ notificationLogs, onViewCust
           </div>
         ) : (
           <div className="divide-y divide-gray-50">
-            {filteredLogs.map((log) => (
+            {visibleLogs.map((log) => (
               <div key={log.id} className="p-5 hover:bg-gray-50 cursor-pointer transition-colors" onClick={() => setSelectedLog(log)}>
                 <div className="flex flex-col sm:flex-row gap-4 sm:items-start justify-between text-right">
                   <div className="space-y-2 flex-grow min-w-0">
@@ -227,6 +232,17 @@ export const LogsView: React.FC<LogsViewProps> = ({ notificationLogs, onViewCust
                 </div>
               </div>
             ))}
+            {visibleLogsCount < filteredLogs.length && (
+              <div className="p-4 flex justify-center bg-gray-50/40">
+                <button
+                  type="button"
+                  onClick={() => setVisibleLogsCount((prev) => prev + 50)}
+                  className="px-5 py-2 bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-sans font-bold transition-colors cursor-pointer"
+                >
+                  عرض المزيد ({filteredLogs.length - visibleLogsCount} متبقي)
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

@@ -1,5 +1,4 @@
-import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { MaintenanceOrder, DeviceStatus, NotificationTemplate, NotificationLog, AppUser, CustomerProfile, StatusHistorySnapshot, isContactOrder } from './types';
 import { 
   dbService, 
@@ -14,7 +13,7 @@ import {
   deleteCurrentLoggedInAccount,
   getCurrentUserId 
 } from './lib/firebase';
-import { DEFAULT_TEMPLATES, formatNotification, getWhatsAppLink, openWhatsAppDirectly, buildStatusHistorySnapshot } from './lib/notifications';
+import { DEFAULT_TEMPLATES, formatNotification, getWhatsAppLink, openWhatsAppDirectly, openSmsDirectly, buildStatusHistorySnapshot } from './lib/notifications';
 import { initializeLocalDatabase } from './lib/seed';
 
 // Import Views
@@ -33,10 +32,12 @@ import {
   sanitizeCustomCustomerBarcode,
   buildCustomerId,
   normalizeCustomerNameKey,
+  normalizeCustomerPhone,
   phonesMatch,
   resolveScannedOrderFromRecords,
   resolveScannedOrderId,
 } from './utils/customerBarcode';
+import { repairGarbledContactName } from './utils/vcfParser';
 
 // Import Lucide Icons
 import { 
@@ -562,13 +563,18 @@ export default function App() {
   };
 
   const openCustomerProfile = (name: string, phone?: string, explicitCustomer?: CustomerProfile) => {
+    const cleanName = repairGarbledContactName(name) || name;
     const matched =
       explicitCustomer ||
       customers.find((c) => {
         if (phone && c.phone && phonesMatch(c.phone, phone)) return true;
-        return normalizeCustomerNameKey(c.name) === normalizeCustomerNameKey(name);
+        return normalizeCustomerNameKey(repairGarbledContactName(c.name) || c.name) === normalizeCustomerNameKey(cleanName);
       });
-    setSelectedCustomerProfile({ name, phone, customer: matched });
+    setSelectedCustomerProfile({
+      name: matched ? (repairGarbledContactName(matched.name) || matched.name) : cleanName,
+      phone: phone || matched?.phone,
+      customer: matched,
+    });
   };
 
   const handleManualSync = async () => {
@@ -604,8 +610,114 @@ export default function App() {
       // 1. Bidirectional sync & Load orders, customers, and logs on startup
       const synced = await dbService.syncData();
       if (seq !== loadSeqRef.current) return;
-      const fetchedOrders = (synced && synced.orders) ? synced.orders : [];
-      const fetchedCustomers = (synced && synced.customers) ? synced.customers : [];
+      let fetchedOrders: MaintenanceOrder[] = (synced && synced.orders) ? synced.orders : [];
+      let fetchedCustomers: CustomerProfile[] = (synced && synced.customers) ? synced.customers : [];
+
+      // One-time silent removal of recently added/imported contact-only names (preserves all real maintenance orders & customers)
+      try {
+        const activeUid = getCurrentUserId();
+        const isCloudActive = Boolean(auth?.currentUser && navigator.onLine);
+        const cleanupFlagKey = `cleanup_recent_names_v1_${activeUid}_${isCloudActive ? 'cloud' : 'local'}`;
+        if (!localStorage.getItem(cleanupFlagKey)) {
+          const realOrders = fetchedOrders.filter((o) => o && !isContactOrder(o));
+          const protectedIds = new Set<string>();
+          const protectedBarcodes = new Set<string>();
+          const protectedPhones = new Set<string>();
+          const protectedNames = new Set<string>();
+
+          realOrders.forEach((o) => {
+            if (o.customerId) protectedIds.add(o.customerId);
+            if (o.customerBarcode) protectedBarcodes.add(o.customerBarcode.trim().toUpperCase());
+            const np = normalizeCustomerPhone(o.customerPhone);
+            if (np) {
+              protectedPhones.add(np);
+              if (np.length >= 9) protectedPhones.add(np.slice(-9));
+            } else {
+              const nk = normalizeCustomerNameKey(repairGarbledContactName(o.customerName) || o.customerName);
+              if (nk) protectedNames.add(nk);
+            }
+          });
+
+          const isProtectedCustomer = (c: CustomerProfile): boolean => {
+            if (!c) return false;
+            if (c.id && protectedIds.has(c.id)) return true;
+            if (c.customerBarcode && protectedBarcodes.has(c.customerBarcode.trim().toUpperCase())) return true;
+            const np = normalizeCustomerPhone(c.phone);
+            if (np && (protectedPhones.has(np) || (np.length >= 9 && protectedPhones.has(np.slice(-9))))) {
+              return true;
+            }
+            if (!np) {
+              const nk = normalizeCustomerNameKey(repairGarbledContactName(c.name) || c.name);
+              if (nk && protectedNames.has(nk)) return true;
+            }
+            return false;
+          };
+
+          const contactOrders = fetchedOrders.filter((o) => o && isContactOrder(o));
+          const unlinkedCustomers = fetchedCustomers.filter((c) => c && !isProtectedCustomer(c));
+
+          const allRecentCandidatesTs = [
+            ...contactOrders.map((o) => Number(o.createdAt || o.updatedAt || 0)),
+            ...unlinkedCustomers.map((c) => Number(c.createdAt || c.updatedAt || 0)),
+          ].filter((t) => t > 0);
+
+          if (allRecentCandidatesTs.length > 0) {
+            const latestTs = Math.max(...allRecentCandidatesTs);
+            const windowStart = latestTs - 7 * 24 * 60 * 60 * 1000;
+
+            const recentContactOrders = contactOrders.filter(
+              (o) => Number(o.createdAt || o.updatedAt || 0) >= windowStart
+            );
+
+            const recentOrderCustomerIds = new Set<string>();
+            const recentOrderBarcodes = new Set<string>();
+            const recentOrderPhones = new Set<string>();
+            const recentOrderNames = new Set<string>();
+            recentContactOrders.forEach((o) => {
+              if (o.customerId) recentOrderCustomerIds.add(o.customerId);
+              if (o.customerBarcode) recentOrderBarcodes.add(o.customerBarcode.trim().toUpperCase());
+              const np = normalizeCustomerPhone(o.customerPhone);
+              if (np) {
+                recentOrderPhones.add(np);
+                if (np.length >= 9) recentOrderPhones.add(np.slice(-9));
+              }
+              const nk = normalizeCustomerNameKey(repairGarbledContactName(o.customerName) || o.customerName);
+              if (nk) recentOrderNames.add(nk);
+            });
+
+            const recentUnlinkedCustomers = unlinkedCustomers.filter((c) => {
+              if (Number(c.createdAt || c.updatedAt || 0) >= windowStart) return true;
+              if (c.id && recentOrderCustomerIds.has(c.id)) return true;
+              if (c.customerBarcode && recentOrderBarcodes.has(c.customerBarcode.trim().toUpperCase())) return true;
+              const np = normalizeCustomerPhone(c.phone);
+              if (np && (recentOrderPhones.has(np) || (np.length >= 9 && recentOrderPhones.has(np.slice(-9))))) {
+                return true;
+              }
+              const nk = normalizeCustomerNameKey(repairGarbledContactName(c.name) || c.name);
+              if (!np && nk && recentOrderNames.has(nk)) return true;
+              return false;
+            });
+
+            if (recentContactOrders.length > 0) {
+              await dbService.clearAllOrders(recentContactOrders);
+              const delOrderIds = new Set(recentContactOrders.map((o) => o.id));
+              fetchedOrders = fetchedOrders.filter((o) => !delOrderIds.has(o.id));
+            }
+            if (recentUnlinkedCustomers.length > 0) {
+              await dbService.clearAllCustomers(recentUnlinkedCustomers);
+              const delCustIds = new Set(recentUnlinkedCustomers.map((c) => c.id));
+              fetchedCustomers = fetchedCustomers.filter((c) => !delCustIds.has(c.id));
+            }
+          }
+
+          localStorage.setItem(cleanupFlagKey, '1');
+          if (isCloudActive) {
+            localStorage.setItem(`cleanup_recent_names_v1_${activeUid}_local`, '1');
+          }
+        }
+      } catch (cleanupErr) {
+        console.warn("Recent imported names cleanup skipped:", cleanupErr);
+      }
 
       const reconciled = await applyReconciliationAndPersist(fetchedCustomers, fetchedOrders);
 
@@ -900,12 +1012,49 @@ export default function App() {
         alert('تم مسح كافة جهات الاتصال وباركودات الزبائن وطلبات الصيانة بالكامل بنجاح.');
       } else {
         const namesToDelete = orders.filter(isContactOrder);
-        
+        const realOrders = orders.filter((o) => o && !isContactOrder(o));
+
+        const protectedIds = new Set<string>();
+        const protectedBarcodes = new Set<string>();
+        const protectedPhones = new Set<string>();
+        const protectedNames = new Set<string>();
+        realOrders.forEach((o) => {
+          if (o.customerId) protectedIds.add(o.customerId);
+          if (o.customerBarcode) protectedBarcodes.add(o.customerBarcode.trim().toUpperCase());
+          const np = normalizeCustomerPhone(o.customerPhone);
+          if (np) {
+            protectedPhones.add(np);
+            if (np.length >= 9) protectedPhones.add(np.slice(-9));
+          } else {
+            const nk = normalizeCustomerNameKey(repairGarbledContactName(o.customerName) || o.customerName);
+            if (nk) protectedNames.add(nk);
+          }
+        });
+
+        const customersToDelete = customers.filter((c) => {
+          if (!c) return false;
+          if (c.id && protectedIds.has(c.id)) return false;
+          if (c.customerBarcode && protectedBarcodes.has(c.customerBarcode.trim().toUpperCase())) return false;
+          const np = normalizeCustomerPhone(c.phone);
+          if (np && (protectedPhones.has(np) || (np.length >= 9 && protectedPhones.has(np.slice(-9))))) {
+            return false;
+          }
+          if (!np) {
+            const nk = normalizeCustomerNameKey(repairGarbledContactName(c.name) || c.name);
+            if (nk && protectedNames.has(nk)) return false;
+          }
+          return true;
+        });
+
         if (namesToDelete.length > 0) {
           await dbService.clearAllOrders(namesToDelete);
-          setOrders(prev => prev.filter(o => !isContactOrder(o)));
+          setOrders((prev) => prev.filter((o) => !isContactOrder(o)));
         }
-        alert('تم مسح كافة الأسماء المستوردة بنجاح.');
+        if (customersToDelete.length > 0) {
+          await dbService.clearAllCustomers(customersToDelete);
+          const delCustIds = new Set(customersToDelete.map((c) => c.id));
+          setCustomers((prev) => prev.filter((c) => !delCustIds.has(c.id)));
+        }
       }
     } catch (err) {
       console.error("Failed to clear names:", err);
@@ -1023,10 +1172,7 @@ export default function App() {
       if (payload.notificationChannel === 'whatsapp') {
         openWhatsAppDirectly(updatedOrder.customerPhone, deliveryMsg);
       } else {
-        const cleanPhone = (updatedOrder.customerPhone || '').replace(/[\s()-]/g, '');
-        if (cleanPhone) {
-          window.open(`sms:${cleanPhone}?body=${encodeURIComponent(deliveryMsg)}`, '_blank');
-        }
+        openSmsDirectly(updatedOrder.customerPhone, deliveryMsg);
       }
       handleLogNotification(
         updatedOrder.id,
@@ -1161,14 +1307,19 @@ export default function App() {
     return () => clearInterval(interval);
   }, [orders, notificationLogs, templates, appUrl]);
 
-  // Function to filter orders that have been in maintenance for more than 3 days without delivery
-  const getOverdueMaintenanceOrders = () => {
+  // Memoized list of maintenance orders overdue by more than 3 days (excluding contact-only & delivered/unrepairable records)
+  const overdueOrders = useMemo(() => {
     const threeDaysInMs = 3 * 24 * 60 * 60 * 1000;
     const now = Date.now();
     return (orders || []).filter(
-      (order) => order && order.status !== DeviceStatus.DELIVERED && (now - (order.createdAt || now)) > threeDaysInMs
+      (order) =>
+        order &&
+        !isContactOrder(order) &&
+        order.status !== DeviceStatus.DELIVERED &&
+        order.status !== DeviceStatus.UNREPAIRABLE &&
+        (now - (order.createdAt || now)) > threeDaysInMs
     );
-  };
+  }, [orders]);
 
   // Search filter for orders
   const getFilteredOrders = (term: string) => {
@@ -1525,9 +1676,10 @@ export default function App() {
           </div>
 
           {/* Navigation Tabs */}
-          <nav className="flex p-1 bg-gray-50 rounded-2xl border border-gray-100/60 overflow-x-auto max-w-full relative order-1 sm:order-2 mx-auto">
+          <nav className="flex items-center gap-1 p-1 bg-gray-50 rounded-2xl border border-gray-100/60 overflow-x-auto max-w-full relative order-1 sm:order-2 mx-auto">
             {isAuthenticated && (!currentUser || !currentUser.permissions || currentUser.permissions.view_dashboard) && (
               <button
+                type="button"
                 onClick={() => {
                   setActiveTab('dashboard');
                   // Remove deep link if any on tab switch
@@ -1535,19 +1687,12 @@ export default function App() {
                     window.history.pushState({}, '', window.location.origin);
                   }
                 }}
-                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-all flex items-center gap-2 whitespace-nowrap z-10 ${
+                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'dashboard'
-                    ? 'text-teal-800'
-                    : 'text-gray-500 hover:text-gray-800'
+                    ? 'bg-white text-teal-800 shadow-xs'
+                    : 'text-gray-500 hover:text-gray-800 hover:bg-white/60'
                 }`}
               >
-                {activeTab === 'dashboard' && (
-                  <motion.span
-                    layoutId="activeTabBg"
-                    className="absolute inset-0 bg-white rounded-xl  z-[-1]"
-                    transition={{ type: "spring", stiffness: 380, damping: 30 }}
-                  />
-                )}
                 <LayoutDashboard className="w-4 h-4" />
                 لوحة التحكم
               </button>
@@ -1555,20 +1700,14 @@ export default function App() {
             
             {isAuthenticated && (!currentUser || !currentUser.permissions || currentUser.permissions.view_orders) && (
               <button
+                type="button"
                 onClick={() => setActiveTab('orders')}
-                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-all flex items-center gap-2 whitespace-nowrap z-10 ${
+                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'orders'
-                    ? 'text-teal-800'
-                    : 'text-gray-500 hover:text-gray-800'
+                    ? 'bg-white text-teal-800 shadow-xs'
+                    : 'text-gray-500 hover:text-gray-800 hover:bg-white/60'
                 }`}
               >
-                {activeTab === 'orders' && (
-                  <motion.span
-                    layoutId="activeTabBg"
-                    className="absolute inset-0 bg-white rounded-xl  z-[-1]"
-                    transition={{ type: "spring", stiffness: 380, damping: 30 }}
-                  />
-                )}
                 <Wrench className="w-4 h-4" />
                 طلبات الصيانة
               </button>
@@ -1576,43 +1715,29 @@ export default function App() {
 
             {isAuthenticated && (!currentUser || !currentUser.permissions || currentUser.permissions.view_orders) && (
               <button
+                type="button"
                 onClick={() => setActiveTab('completed')}
-                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-all flex items-center gap-2 whitespace-nowrap z-10 ${
+                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'completed'
-                    ? 'text-teal-800'
-                    : 'text-gray-500 hover:text-gray-800'
+                    ? 'bg-white text-teal-800 shadow-xs'
+                    : 'text-gray-500 hover:text-gray-800 hover:bg-white/60'
                 }`}
               >
-                {activeTab === 'completed' && (
-                  <motion.span
-                    layoutId="activeTabBg"
-                    className="absolute inset-0 bg-white rounded-xl  z-[-1]"
-                    transition={{ type: "spring", stiffness: 380, damping: 30 }}
-                  />
-                )}
                 <CheckCircle className="w-4 h-4" />
                 الأجهزة المنجزة
               </button>
             )}
-            
-
 
             {isAuthenticated && (!currentUser || !currentUser.permissions || currentUser.permissions.view_orders) && (
               <button
+                type="button"
                 onClick={() => setActiveTab('contacts')}
-                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-all flex items-center gap-2 whitespace-nowrap z-10 ${
+                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'contacts'
-                    ? 'text-teal-800'
-                    : 'text-gray-500 hover:text-gray-800'
+                    ? 'bg-white text-teal-800 shadow-xs'
+                    : 'text-gray-500 hover:text-gray-800 hover:bg-white/60'
                 }`}
               >
-                {activeTab === 'contacts' && (
-                  <motion.span
-                    layoutId="activeTabBg"
-                    className="absolute inset-0 bg-white rounded-xl  z-[-1]"
-                    transition={{ type: "spring", stiffness: 380, damping: 30 }}
-                  />
-                )}
                 <User className="w-4 h-4 text-indigo-600" />
                 الاسماء
               </button>
@@ -1620,20 +1745,14 @@ export default function App() {
 
             {!isAuthenticated && (
               <button
+                type="button"
                 onClick={() => setActiveTab('dashboard')}
-                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-all flex items-center gap-2 whitespace-nowrap z-10 ${
+                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'dashboard'
-                    ? 'text-teal-800'
-                    : 'text-gray-500 hover:text-gray-800'
+                    ? 'bg-white text-teal-800 shadow-xs'
+                    : 'text-gray-500 hover:text-gray-800 hover:bg-white/60'
                 }`}
               >
-                {activeTab === 'dashboard' && (
-                  <motion.span
-                    layoutId="activeTabBg"
-                    className="absolute inset-0 bg-white rounded-xl  z-[-1]"
-                    transition={{ type: "spring", stiffness: 380, damping: 30 }}
-                  />
-                )}
                 <Lock className="w-4 h-4 text-amber-500 animate-pulse" />
                 تسجيل الدخول للموظفين
               </button>
@@ -1642,41 +1761,27 @@ export default function App() {
             {isAuthenticated && (!currentUser || !currentUser.permissions || currentUser.permissions.access_settings) && (
               <>
               <button
+                type="button"
                 onClick={() => setActiveTab('logs')}
-                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-all flex items-center gap-2 whitespace-nowrap z-10 ${
+                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'logs'
-                    ? 'text-teal-800'
-                    : 'text-gray-500 hover:text-gray-800'
+                    ? 'bg-white text-teal-800 shadow-xs'
+                    : 'text-gray-500 hover:text-gray-800 hover:bg-white/60'
                 }`}
               >
-                {activeTab === 'logs' && (
-                  <motion.span
-                    layoutId="activeTabBg"
-                    className="absolute inset-0 bg-white rounded-xl  z-[-1]"
-                    transition={{ type: "spring", stiffness: 380, damping: 30 }}
-                  />
-                )}
                 <FileText className="w-4 h-4" />
                 الرسائل المرسلة
               </button>
 
               <button
+                type="button"
                 onClick={() => setActiveTab('notifications')}
-                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-all flex items-center gap-2 whitespace-nowrap z-10 ${
+                className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'notifications'
-                    ? 'text-teal-800'
-                    : 'text-gray-500 hover:text-gray-800'
+                    ? 'bg-white text-teal-800 shadow-xs'
+                    : 'text-gray-500 hover:text-gray-800 hover:bg-white/60'
                 }`}
               >
-                                
-
-{activeTab === 'notifications' && (
-                  <motion.span
-                    layoutId="activeTabBg"
-                    className="absolute inset-0 bg-white rounded-xl  z-[-1]"
-                    transition={{ type: "spring", stiffness: 380, damping: 30 }}
-                  />
-                )}
                 <Settings className="w-4 h-4" />
                 الاعدادات
               </button>
@@ -1698,15 +1803,10 @@ export default function App() {
             <p className="text-gray-500 font-sans mt-4 font-bold text-sm">جاري تحميل البيانات السحابية بأمان...</p>
           </div>
         ) : (
-          <AnimatePresence mode="wait">
-            {!isAuthenticated ? (
-              <motion.div
+          !isAuthenticated ? (
+              <div
                 key="login-panel"
-                initial={{ opacity: 0, scale: 0.95 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.95 }}
-                transition={{ duration: 0.3, ease: "easeOut" }}
-                className={`w-full mx-auto my-8 bg-white rounded-3xl border border-gray-100 overflow-hidden text-right shadow-2xl transition-all duration-300 ${
+                className={`w-full mx-auto my-8 bg-white rounded-3xl border border-gray-100 overflow-hidden text-right shadow-2xl transition-all duration-200 ${
                   authMode === 'firebase_register' ? 'max-w-xl' : 'max-w-md'
                 }`}
                 dir="rtl"
@@ -2066,199 +2166,150 @@ export default function App() {
 
                   </form>
                 </div>
-              </motion.div>
+              </div>
             ) : (
-              <>
+              <div key={activeTab}>
                 {activeTab === 'dashboard' && (
-                  <motion.div
-                    key="dashboard"
-                    initial={{ opacity: 0, y: 20, filter: "blur(4px)" }}
-                    animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-                    exit={{ opacity: 0, y: -20, filter: "blur(4px)" }}
-                    transition={{ duration: 0.3, ease: "easeOut" }}
-                  >
-                    <DashboardView
-                      orders={orders}
-                      notificationLogs={notificationLogs}
-                      onNavigateToOrders={(tab = 'orders', status = 'all', searchTerm = '') => { 
-                        setActiveTab(tab); 
-                        setOrdersStatusFilter(status); 
-                        if (searchTerm) {
-                          setOrdersSearchTerm(searchTerm);
-                        }
-                      }}
-                      onSendWhatsAppReminder={handleSendWhatsAppReminder}
-                      overdueOrders={getOverdueMaintenanceOrders()}
-                      onScanClick={() => setIsScannerOpen(true)}
-                      initialSearchTerm={activeTab === 'dashboard' ? dashboardSearchTerm : ''}
-                      onClearInitialSearch={() => setDashboardSearchTerm('')}
-                      onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
-                      canAddOrder={currentUser?.permissions ? currentUser.permissions.add_orders : true}
-                      onAddOrderClick={() => {
-                        setPrefillCustomerForAdd(null);
-                        setOrdersSearchTerm('');
-                        setOrdersStatusFilter('all');
-                        setOpenAddOrderModal(true);
-                        setActiveTab('orders');
-                      }}
-                    />
-                  </motion.div>
+                  <DashboardView
+                    orders={orders}
+                    notificationLogs={notificationLogs}
+                    onNavigateToOrders={(tab = 'orders', status = 'all', searchTerm = '') => { 
+                      setActiveTab(tab); 
+                      setOrdersStatusFilter(status); 
+                      if (searchTerm) {
+                        setOrdersSearchTerm(searchTerm);
+                      }
+                    }}
+                    onSendWhatsAppReminder={handleSendWhatsAppReminder}
+                    overdueOrders={overdueOrders}
+                    onScanClick={() => setIsScannerOpen(true)}
+                    initialSearchTerm={activeTab === 'dashboard' ? dashboardSearchTerm : ''}
+                    onClearInitialSearch={() => setDashboardSearchTerm('')}
+                    onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
+                    canAddOrder={currentUser?.permissions ? currentUser.permissions.add_orders : true}
+                    onAddOrderClick={() => {
+                      setPrefillCustomerForAdd(null);
+                      setOrdersSearchTerm('');
+                      setOrdersStatusFilter('all');
+                      setOpenAddOrderModal(true);
+                      setActiveTab('orders');
+                    }}
+                  />
                 )}
 
                 {activeTab === 'orders' && (
-                  <motion.div
-                    key="orders"
-                    initial={{ opacity: 0, y: 20, filter: "blur(4px)" }}
-                    animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-                    exit={{ opacity: 0, y: -20, filter: "blur(4px)" }}
-                    transition={{ duration: 0.3, ease: "easeOut" }}
-                  >
-                    <OrdersView
-                      orders={orders}
-                      customers={customers}
-                      viewType="active"
-                      templates={templates}
-                      appUrl={appUrl}
-                      onSaveOrder={handleSaveOrder}
-                      onDeleteOrder={handleDeleteOrder}
-                      onClearAllOrders={handleClearAllOrders}
-                      onTriggerDelivery={handleTriggerDelivery}
-                      onLogNotification={handleLogNotification}
-                      onScanClick={() => setIsScannerOpen(true)}
-                      initialSearchTerm={activeTab === 'orders' ? ordersSearchTerm : ''}
-                      onClearInitialSearch={() => setOrdersSearchTerm('')}
-                      initialStatusFilter={ordersStatusFilter}
-                      onClearInitialStatusFilter={() => setOrdersStatusFilter('')}
-                      currentUser={currentUser}
-                      onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
-                      initialOpenAddModal={openAddOrderModal}
-                      onClearInitialOpenAddModal={() => setOpenAddOrderModal(false)}
-                      initialPrefillCustomer={prefillCustomerForAdd}
-                      onClearInitialPrefillCustomer={() => setPrefillCustomerForAdd(null)}
-                    />
-                  </motion.div>
+                  <OrdersView
+                    orders={orders}
+                    customers={customers}
+                    viewType="active"
+                    templates={templates}
+                    appUrl={appUrl}
+                    onSaveOrder={handleSaveOrder}
+                    onDeleteOrder={handleDeleteOrder}
+                    onClearAllOrders={handleClearAllOrders}
+                    onTriggerDelivery={handleTriggerDelivery}
+                    onLogNotification={handleLogNotification}
+                    onScanClick={() => setIsScannerOpen(true)}
+                    initialSearchTerm={activeTab === 'orders' ? ordersSearchTerm : ''}
+                    onClearInitialSearch={() => setOrdersSearchTerm('')}
+                    initialStatusFilter={ordersStatusFilter}
+                    onClearInitialStatusFilter={() => setOrdersStatusFilter('')}
+                    currentUser={currentUser}
+                    onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
+                    initialOpenAddModal={openAddOrderModal}
+                    onClearInitialOpenAddModal={() => setOpenAddOrderModal(false)}
+                    initialPrefillCustomer={prefillCustomerForAdd}
+                    onClearInitialPrefillCustomer={() => setPrefillCustomerForAdd(null)}
+                  />
                 )}
 
                 {activeTab === 'completed' && (
-                  <motion.div
-                    key="completed"
-                    initial={{ opacity: 0, y: 20, filter: "blur(4px)" }}
-                    animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-                    exit={{ opacity: 0, y: -20, filter: "blur(4px)" }}
-                    transition={{ duration: 0.3, ease: "easeOut" }}
-                  >
-                    <OrdersView
-                      orders={orders}
-                      customers={customers}
-                      viewType="completed"
-                      templates={templates}
-                      appUrl={appUrl}
-                      onSaveOrder={handleSaveOrder}
-                      onDeleteOrder={handleDeleteOrder}
-                      onClearAllOrders={handleClearAllOrders}
-                      onTriggerDelivery={handleTriggerDelivery}
-                      onLogNotification={handleLogNotification}
-                      onScanClick={() => setIsScannerOpen(true)}
-                      initialSearchTerm={activeTab === 'completed' ? ordersSearchTerm : ''}
-                      onClearInitialSearch={() => setOrdersSearchTerm('')}
-                      initialStatusFilter={ordersStatusFilter}
-                      onClearInitialStatusFilter={() => setOrdersStatusFilter('')}
-                      currentUser={currentUser}
-                      onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
-                    />
-                  </motion.div>
+                  <OrdersView
+                    orders={orders}
+                    customers={customers}
+                    viewType="completed"
+                    templates={templates}
+                    appUrl={appUrl}
+                    onSaveOrder={handleSaveOrder}
+                    onDeleteOrder={handleDeleteOrder}
+                    onClearAllOrders={handleClearAllOrders}
+                    onTriggerDelivery={handleTriggerDelivery}
+                    onLogNotification={handleLogNotification}
+                    onScanClick={() => setIsScannerOpen(true)}
+                    initialSearchTerm={activeTab === 'completed' ? ordersSearchTerm : ''}
+                    onClearInitialSearch={() => setOrdersSearchTerm('')}
+                    initialStatusFilter={ordersStatusFilter}
+                    onClearInitialStatusFilter={() => setOrdersStatusFilter('')}
+                    currentUser={currentUser}
+                    onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
+                  />
                 )}
 
-
-
-{activeTab === 'contacts' && (
-                  <motion.div
-                    key="contacts"
-                    initial={{ opacity: 0, y: 20, filter: "blur(4px)" }}
-                    animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-                    exit={{ opacity: 0, y: -20, filter: "blur(4px)" }}
-                    transition={{ duration: 0.3, ease: "easeOut" }}
-                  >
-                    <ContactsView
-                      customers={customers}
-                      orders={orders}
-                      onSaveOrder={handleSaveOrder}
-                      onDeleteOrder={handleDeleteOrder}
-                      onSaveCustomer={handleSaveCustomer}
-                      onDeleteCustomer={handleDeleteCustomer}
-                      onScanClick={() => setIsScannerOpen(true)}
-                      initialSearchTerm={activeTab === 'contacts' ? contactsSearchTerm : ''}
-                      onClearInitialSearch={() => setContactsSearchTerm('')}
-                      currentUser={currentUser}
-                      onClearNames={handleClearNames}
-                      onViewCustomer={(name, phone, customer) => openCustomerProfile(name, phone, customer)}
-                    />
-                  </motion.div>
+                {activeTab === 'contacts' && (
+                  <ContactsView
+                    customers={customers}
+                    orders={orders}
+                    onSaveOrder={handleSaveOrder}
+                    onDeleteOrder={handleDeleteOrder}
+                    onSaveCustomer={handleSaveCustomer}
+                    onDeleteCustomer={handleDeleteCustomer}
+                    onScanClick={() => setIsScannerOpen(true)}
+                    initialSearchTerm={activeTab === 'contacts' ? contactsSearchTerm : ''}
+                    onClearInitialSearch={() => setContactsSearchTerm('')}
+                    currentUser={currentUser}
+                    onClearNames={handleClearNames}
+                    onViewCustomer={(name, phone, customer) => openCustomerProfile(name, phone, customer)}
+                  />
                 )}
+
                 {activeTab === 'logs' && (
-                  <motion.div
-                    key="logs"
-                    initial={{ opacity: 0, y: 20, filter: "blur(4px)" }}
-                    animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-                    exit={{ opacity: 0, y: -20, filter: "blur(4px)" }}
-                    transition={{ duration: 0.3, ease: "easeOut" }}
-                  >
-                    <LogsView 
-                      notificationLogs={notificationLogs}
-                      onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
-                    />
-                  </motion.div>
+                  <LogsView 
+                    notificationLogs={notificationLogs}
+                    onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
+                  />
                 )}
+
                 {activeTab === 'notifications' && (
-                  <motion.div
-                    key="notifications"
-                    initial={{ opacity: 0, y: 20, filter: "blur(4px)" }}
-                    animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-                    exit={{ opacity: 0, y: -20, filter: "blur(4px)" }}
-                    transition={{ duration: 0.3, ease: "easeOut" }}
-                  >
-                    <NotificationSettingsView
-                      templates={templates}
-                      notificationLogs={notificationLogs}
-                      onSaveTemplate={handleSaveTemplate}
-                      onClearLogs={handleClearLogs}
-                      onClearNames={handleClearNames}
-                      orders={orders}
-                      onClearAllOrders={handleClearAllOrders}
-                      onSettingsSaved={() => {
-                        const isAuthLocal = localStorage.getItem('isAppAuthenticated') === 'true';
-                        const isAuthSession = sessionStorage.getItem('isAppAuthenticated') === 'true';
-                        setIsAuthenticated(isAuthLocal || isAuthSession);
+                  <NotificationSettingsView
+                    templates={templates}
+                    notificationLogs={notificationLogs}
+                    onSaveTemplate={handleSaveTemplate}
+                    onClearLogs={handleClearLogs}
+                    onClearNames={handleClearNames}
+                    orders={orders}
+                    onClearAllOrders={handleClearAllOrders}
+                    onSettingsSaved={() => {
+                      const isAuthLocal = localStorage.getItem('isAppAuthenticated') === 'true';
+                      const isAuthSession = sessionStorage.getItem('isAppAuthenticated') === 'true';
+                      setIsAuthenticated(isAuthLocal || isAuthSession);
 
-                        // Reload templates from localStorage to sync any auto-replacements
-                        const storedTemplates = localStorage.getItem('db_templates');
-                        if (storedTemplates) {
-                          try {
-                            const parsedTemplates = JSON.parse(storedTemplates);
-                            if (Array.isArray(parsedTemplates)) {
-                              setTemplates(parsedTemplates);
-                            }
-                          } catch (e) {
-                            console.error("Error reloading templates in onSettingsSaved:", e);
+                      // Reload templates from localStorage to sync any auto-replacements
+                      const storedTemplates = localStorage.getItem('db_templates');
+                      if (storedTemplates) {
+                        try {
+                          const parsedTemplates = JSON.parse(storedTemplates);
+                          if (Array.isArray(parsedTemplates)) {
+                            setTemplates(parsedTemplates);
                           }
+                        } catch (e) {
+                          console.error("Error reloading templates in onSettingsSaved:", e);
                         }
+                      }
 
-                        dbService.saveAppSettingsBackup(); // Trigger immediate cloud/local backup of settings
-                      }}
-                      onRefreshData={async () => {
-                        const [freshOrders, freshCustomers] = await Promise.all([
-                          dbService.getOrders(),
-                          dbService.getCustomers(),
-                        ]);
-                        await applyReconciliationAndPersist(freshCustomers, freshOrders);
-                      }}
-                      onForceSync={handleForceSync}
-                    />
-                  </motion.div>
+                      dbService.saveAppSettingsBackup(); // Trigger immediate cloud/local backup of settings
+                    }}
+                    onRefreshData={async () => {
+                      const [freshOrders, freshCustomers] = await Promise.all([
+                        dbService.getOrders(),
+                        dbService.getCustomers(),
+                      ]);
+                      await applyReconciliationAndPersist(freshCustomers, freshOrders);
+                    }}
+                    onForceSync={handleForceSync}
+                  />
                 )}
-              </>
-            )}
-          </AnimatePresence>
+              </div>
+            )
         )}
 
       {isScannerOpen && (

@@ -1,11 +1,17 @@
 export const isContactOrder = (o: any) => {
   if (!o || typeof o !== 'object') return false;
-  return o.deviceType === 'جهة اتصال' || 
-         o.brandModel === 'مستورد من الهاتف' || 
-         o.brandModel === 'مستورد من VCF' || 
-         o.brandModel === 'مستورد من Excel' ||
-         o.brandModel === 'مستورد من إكسل' ||
-         o.faultDescription === 'جهة اتصال مستوردة';
+  const idStr = String(o.id || '');
+  return (
+    o.deviceType === 'جهة اتصال' ||
+    o.brandModel === 'مستورد من الهاتف' ||
+    o.brandModel === 'مستورد من VCF' ||
+    o.brandModel === 'مستورد من ملف' ||
+    o.brandModel === 'مستورد من Excel' ||
+    o.brandModel === 'مستورد من إكسل' ||
+    o.faultDescription === 'جهة اتصال مستوردة' ||
+    o.faultDescription === 'جهة اتصال مستوردة للهاتف' ||
+    /^(?:CON|CNT)-/i.test(idStr)
+  );
 };
 
 export enum DeviceStatus {
