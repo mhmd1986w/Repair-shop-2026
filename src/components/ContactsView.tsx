@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useDeferredValue } from 'react';
+import React, { useState, useMemo, useEffect, useDeferredValue, useCallback } from 'react';
 import {
   MaintenanceOrder,
   DeviceStatus,
@@ -55,6 +55,7 @@ interface ContactsViewProps {
   currentUser: AppUser | null;
   onClearNames?: (clearAll: boolean) => void;
   onViewCustomer?: (name: string, phone?: string, customer?: CustomerProfile) => void;
+  settingsVersion?: number;
 }
 
 interface MergedCustomerItem {
@@ -66,10 +67,177 @@ interface MergedCustomerItem {
   notes?: string;
   totalDevices: number;
   latestOrderDate: number;
+  latestOrderId: string;
+  qrPayload: string;
   orders: MaintenanceOrder[];
 }
 
-export const ContactsView: React.FC<ContactsViewProps> = ({
+interface ContactCardProps {
+  cust: MergedCustomerItem;
+  isCopied: boolean;
+  onViewCustomer?: (name: string, phone?: string, customer?: CustomerProfile) => void;
+  onDelete: (cust: MergedCustomerItem) => void;
+  onCopy: (id: string, value: string) => void;
+  onPrint: (cust: MergedCustomerItem) => void;
+  onWhatsApp: (phone: string) => void;
+}
+
+const ContactCard = React.memo<ContactCardProps>(({
+  cust,
+  isCopied,
+  onViewCustomer,
+  onDelete,
+  onCopy,
+  onPrint,
+  onWhatsApp,
+}) => {
+  const copyVal = cust.latestOrderId || cust.phone;
+  return (
+    <div className="perf-card bg-white p-4 rounded-3xl border border-gray-100 hover:border-indigo-200 transition-colors flex flex-col justify-between">
+      <div>
+        <div className="flex justify-between items-start mb-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div
+              onClick={() => onViewCustomer?.(cust.name, cust.phone, cust.profile || undefined)}
+              className="w-10 h-10 rounded-full bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-700 font-bold text-sm shrink-0 cursor-pointer hover:ring-2 hover:ring-indigo-300 transition-all"
+              title="فتح سجل وتقرير الزبون"
+            >
+              {cust.name.substring(0, 1) || 'ع'}
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3
+                  onClick={() => onViewCustomer?.(cust.name, cust.phone, cust.profile || undefined)}
+                  className="font-sans font-bold text-gray-900 hover:text-indigo-600 hover:underline cursor-pointer text-sm leading-tight transition-colors truncate"
+                  title="فتح سجل الزبون وتقرير الصيانة والرسائل"
+                >
+                  {cust.name || 'بدون اسم'}
+                </h3>
+                <span className="text-[10px] font-bold font-mono tabular-nums text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded-md">
+                  {cust.totalDevices} أجهزة
+                </span>
+              </div>
+              <div className="flex items-center gap-1 text-gray-500 text-xs mt-1 font-mono tabular-nums">
+                <Phone className="w-3 h-3" />
+                <span dir="ltr">{cust.phone || 'غير مسجل'}</span>
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onDelete(cust)}
+            className="p-1.5 text-rose-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-all cursor-pointer"
+            title="حذف العميل وكافة سجلاته"
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="mt-2 p-2.5 rounded-2xl bg-slate-50 border border-slate-200/80 flex items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => onViewCustomer?.(cust.name, cust.phone, cust.profile || undefined)}
+              className="p-1 bg-white rounded-xl border border-slate-200 hover:border-teal-400 transition-colors shrink-0 cursor-pointer"
+              title="اضغط لفتح الملف الشخصي للزبون"
+            >
+              <QRCodeGenerator
+                value={cust.qrPayload}
+                mode="auto"
+                compact
+                size={58}
+                marginModules={1}
+                errorCorrectionLevel="L"
+              />
+            </button>
+            <div className="min-w-0">
+              <span className="text-[9px] font-sans font-bold text-teal-800 block leading-none">
+                QR معلومات الزبون
+              </span>
+              <span
+                className="font-mono tabular-nums text-xs font-black text-gray-900 truncate block mt-1"
+                dir="ltr"
+              >
+                {cust.latestOrderId || (cust.phone || 'بدون طلبات')}
+              </span>
+            </div>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {copyVal && (
+              <button
+                type="button"
+                onClick={() => onCopy(cust.id, copyVal)}
+                className="p-1.5 rounded-lg bg-white border border-gray-200 hover:border-teal-300 text-gray-600 hover:text-teal-700 cursor-pointer"
+                title={cust.latestOrderId ? 'نسخ رقم الطلب' : 'نسخ رقم الهاتف'}
+              >
+                {isCopied ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onPrint(cust)}
+              className="p-1.5 rounded-lg bg-white border border-gray-200 hover:border-amber-300 text-gray-600 hover:text-amber-700 cursor-pointer"
+              title="طباعة ملصق QR الزبون"
+            >
+              <Printer className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        {cust.latestOrderDate > 0 && (
+          <div className="mt-3 pt-2.5 border-t border-gray-50 flex justify-between items-center text-[10px] text-gray-400 font-sans">
+            <span>آخر نشاط:</span>
+            <span>
+              {!isNaN(new Date(cust.latestOrderDate).getTime())
+                ? new Date(cust.latestOrderDate).toLocaleDateString('ar-SA')
+                : 'غير محدد'}
+            </span>
+          </div>
+        )}
+
+        <div className="mt-3 space-y-2">
+          <button
+            type="button"
+            onClick={() => onViewCustomer?.(cust.name, cust.phone, cust.profile || undefined)}
+            className="w-full flex items-center justify-center gap-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 py-2 rounded-xl text-xs font-sans font-bold transition-colors cursor-pointer border border-indigo-100"
+            title="عرض سجل الزبون الكامل، بطاقة QR، تقرير الصيانة، والرسائل"
+          >
+            <QrCode className="w-3.5 h-3.5" />
+            <span>ملف الزبون والـ QR والأجهزة</span>
+          </button>
+
+          {cust.phone && (
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => onWhatsApp(cust.phone)}
+                className="flex-1 flex items-center justify-center gap-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 py-2 rounded-xl text-xs font-sans font-bold transition-colors cursor-pointer"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                مراسلة
+              </button>
+              <a
+                href={`tel:${cust.phone}`}
+                className="flex-1 flex items-center justify-center gap-1.5 bg-gray-50 hover:bg-gray-100 text-gray-700 py-2 rounded-xl text-xs font-sans font-bold transition-colors"
+              >
+                <PhoneCall className="w-3.5 h-3.5" />
+                اتصال
+              </a>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+export const ContactsView: React.FC<ContactsViewProps> = React.memo(({
   customers = [],
   orders,
   onSaveOrder,
@@ -82,6 +250,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   currentUser,
   onClearNames,
   onViewCustomer,
+  settingsVersion: _settingsVersion,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [showAddModal, setShowAddModal] = useState(false);
@@ -130,6 +299,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   // Build unified list combining CustomerProfile records and all associated MaintenanceOrders in O(N)
   const allMergedCustomers = useMemo(() => {
     const itemsMap = new Map<string, MergedCustomerItem>();
+    const latestDeviceOrderTs = new Map<string, number>();
     const profileByBarcode = new Map<string, CustomerProfile>();
     const profileByPhone = new Map<string, CustomerProfile>();
     const profileByName = new Map<string, CustomerProfile>();
@@ -159,6 +329,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         notes: c.notes,
         totalDevices: 0,
         latestOrderDate: c.updatedAt || c.createdAt || 0,
+        latestOrderId: '',
+        qrPayload: '',
         orders: [],
       });
     });
@@ -202,6 +374,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             customerBarcode: order.customerBarcode || '',
             totalDevices: 0,
             latestOrderDate: order.createdAt || 0,
+            latestOrderId: '',
+            qrPayload: '',
             orders: [],
           });
         }
@@ -218,6 +392,12 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       }
       if (!isContactOrder(order)) {
         item.totalDevices += 1;
+        const orderTs = Number(order.createdAt || order.updatedAt || 0);
+        const prevTs = latestDeviceOrderTs.get(targetKey) ?? -1;
+        if (!item.latestOrderId || orderTs >= prevTs) {
+          item.latestOrderId = order.id || '';
+          latestDeviceOrderTs.set(targetKey, orderTs);
+        }
       }
       item.orders.push(order);
 
@@ -226,16 +406,34 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       }
     });
 
-    return Array.from(itemsMap.values()).sort((a, b) => b.latestOrderDate - a.latestOrderDate);
+    const result = Array.from(itemsMap.values()).sort((a, b) => b.latestOrderDate - a.latestOrderDate);
+    result.forEach((cust) => {
+      cust.qrPayload =
+        buildCustomerQrPayload({
+          customer: cust.profile,
+          name: cust.name,
+          phone: cust.phone,
+          customerBarcode: cust.customerBarcode,
+          notes: cust.notes,
+          orders: cust.orders,
+          maxLength: 550,
+        }) ||
+        cust.latestOrderId ||
+        cust.phone ||
+        cust.name;
+    });
+    return result;
   }, [customers, orders]);
 
   const mergedCustomers = useMemo(() => {
     const q = deferredSearchTerm.trim().toLowerCase();
     if (!q) return allMergedCustomers;
+    const hasDigits = /\d/.test(q);
     return allMergedCustomers.filter(
       (c) =>
         (c.name || '').toLowerCase().includes(q) ||
         (c.phone || '').toLowerCase().includes(q) ||
+        (hasDigits && c.phone && phonesMatch(c.phone, deferredSearchTerm)) ||
         c.orders.some((o) => (o.id || '').toLowerCase().includes(q))
     );
   }, [allMergedCustomers, deferredSearchTerm]);
@@ -245,7 +443,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     [mergedCustomers, visibleCount]
   );
 
-  const handleCopyBarcode = async (id: string, code: string) => {
+  const handleCopyBarcode = useCallback(async (id: string, code: string) => {
     if (!code) return;
     try {
       await navigator.clipboard.writeText(code);
@@ -254,10 +452,17 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     } catch {
       // ignore
     }
-  };
+  }, []);
 
-  const handlePrintCustomerCard = (cust: MergedCustomerItem) => {
-    const latestOrderId = cust.orders.find((o) => !isContactOrder(o))?.id || '';
+  const handlePrintCustomerCard = useCallback((cust: MergedCustomerItem) => {
+    const escapeHtml = (s: string) =>
+      String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    const latestOrderId = cust.latestOrderId || cust.orders.find((o) => !isContactOrder(o))?.id || '';
     const centerName = localStorage.getItem('centerName') || 'مركز الصيانة الذكي';
     const centerMobile = localStorage.getItem('centerMobile') || '';
     const compactPayload = buildCustomerQrPayload({
@@ -334,11 +539,11 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         <body>
           <div class="card">
             <div class="meta">
-              <div class="center">${centerName}${centerMobile ? ` · ${centerMobile}` : ''}</div>
-              <div class="cust">${cust.name}</div>
-              ${cust.phone ? `<div class="phone">${cust.phone}</div>` : ''}
+              <div class="center">${escapeHtml(centerName)}${centerMobile ? ` · ${escapeHtml(centerMobile)}` : ''}</div>
+              <div class="cust">${escapeHtml(cust.name)}</div>
+              ${cust.phone ? `<div class="phone">${escapeHtml(cust.phone)}</div>` : ''}
               <div class="tag">QR معلومات الزبون</div>
-              ${latestOrderId ? `<div class="code">${latestOrderId}</div>` : ''}
+              ${latestOrderId ? `<div class="code">${escapeHtml(latestOrderId)}</div>` : ''}
             </div>
             <div class="qr-box">
               ${qrSvgHtml}
@@ -348,11 +553,11 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       </html>
     `;
     printHtmlViaIframe(html);
-  };
+  }, []);
 
-  const openWhatsApp = (phone: string) => {
+  const openWhatsApp = useCallback((phone: string) => {
     openWhatsAppDirectly(phone, 'مرحباً، شكراً لتعاملك مع مركز الصيانة.');
-  };
+  }, []);
 
   const handleAddCustomer = async () => {
     if (!newName.trim() || !newPhone.trim()) {
@@ -409,7 +614,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     }
   };
 
-  const handleDeleteCustomerClick = async (cust: MergedCustomerItem) => {
+  const handleDeleteCustomerClick = useCallback(async (cust: MergedCustomerItem) => {
     const confirmDelete = window.confirm(
       `هل أنت متأكد من مسح العميل ${cust.name} (${cust.phone || 'بدون هاتف'}) وكافة السجلات التابعة له نهائياً؟`
     );
@@ -427,7 +632,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     } catch {
       alert('حدث خطأ أثناء مسح بيانات العميل');
     }
-  };
+  }, [onDeleteCustomer, onDeleteOrder]);
 
   return (
     <div className="space-y-6" dir="rtl">
@@ -558,167 +763,16 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         <>
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {visibleCustomers.map((cust) => (
-            <div
+            <ContactCard
               key={cust.id}
-              className="bg-white p-4 rounded-3xl border border-gray-100 hover:border-indigo-200 transition-colors flex flex-col justify-between"
-            >
-              <div>
-                <div className="flex justify-between items-start mb-3">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div
-                      onClick={() => onViewCustomer?.(cust.name, cust.phone, cust.profile || undefined)}
-                      className="w-10 h-10 rounded-full bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-700 font-bold text-sm shrink-0 cursor-pointer hover:ring-2 hover:ring-indigo-300 transition-all"
-                      title="فتح سجل وتقرير الزبون"
-                    >
-                      {cust.name.substring(0, 1) || 'ع'}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h3
-                          onClick={() => onViewCustomer?.(cust.name, cust.phone, cust.profile || undefined)}
-                          className="font-sans font-bold text-gray-900 hover:text-indigo-600 hover:underline cursor-pointer text-sm leading-tight transition-colors truncate"
-                          title="فتح سجل الزبون وتقرير الصيانة والرسائل"
-                        >
-                          {cust.name || 'بدون اسم'}
-                        </h3>
-                        <span className="text-[10px] font-bold font-mono tabular-nums text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded-md">
-                          {cust.totalDevices} أجهزة
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1 text-gray-500 text-xs mt-1 font-mono tabular-nums">
-                        <Phone className="w-3 h-3" />
-                        <span dir="ltr">{cust.phone || 'غير مسجل'}</span>
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteCustomerClick(cust)}
-                    className="p-1.5 text-rose-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-all cursor-pointer"
-                    title="حذف العميل وكافة سجلاته"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-
-                {/* Customer Full Info QR Box (Order Number based) */}
-                {(() => {
-                  const latestOrderId = cust.orders.find((o) => !isContactOrder(o))?.id || '';
-                  const copyVal = latestOrderId || cust.phone;
-                  return (
-                    <div className="mt-2 p-2.5 rounded-2xl bg-slate-50 border border-slate-200/80 flex items-center justify-between gap-2.5">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <button
-                          type="button"
-                          onClick={() => onViewCustomer?.(cust.name, cust.phone, cust.profile || undefined)}
-                          className="p-1 bg-white rounded-xl border border-slate-200 hover:border-teal-400 transition-colors shrink-0 cursor-pointer"
-                          title="اضغط لفتح الملف الشخصي للزبون"
-                        >
-                          <QRCodeGenerator
-                            value={
-                              buildCustomerQrPayload({
-                                customer: cust.profile,
-                                name: cust.name,
-                                phone: cust.phone,
-                                customerBarcode: cust.customerBarcode,
-                                notes: cust.notes,
-                                orders: cust.orders,
-                                maxLength: 550,
-                              }) || latestOrderId || cust.phone || cust.name
-                            }
-                            mode="auto"
-                            compact
-                            size={58}
-                            marginModules={1}
-                            errorCorrectionLevel="L"
-                          />
-                        </button>
-                        <div className="min-w-0">
-                          <span className="text-[9px] font-sans font-bold text-teal-800 block leading-none">
-                            QR معلومات الزبون
-                          </span>
-                          <span
-                            className="font-mono tabular-nums text-xs font-black text-gray-900 truncate block mt-1"
-                            dir="ltr"
-                          >
-                            {latestOrderId || (cust.phone || 'بدون طلبات')}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {copyVal && (
-                          <button
-                            type="button"
-                            onClick={() => handleCopyBarcode(cust.id, copyVal)}
-                            className="p-1.5 rounded-lg bg-white border border-gray-200 hover:border-teal-300 text-gray-600 hover:text-teal-700 cursor-pointer"
-                            title={latestOrderId ? 'نسخ رقم الطلب' : 'نسخ رقم الهاتف'}
-                          >
-                            {copiedId === cust.id ? (
-                              <Check className="w-3.5 h-3.5 text-emerald-600" />
-                            ) : (
-                              <Copy className="w-3.5 h-3.5" />
-                            )}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => handlePrintCustomerCard(cust)}
-                          className="p-1.5 rounded-lg bg-white border border-gray-200 hover:border-amber-300 text-gray-600 hover:text-amber-700 cursor-pointer"
-                          title="طباعة ملصق QR الزبون"
-                        >
-                          <Printer className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })()}
-              </div>
-
-              <div>
-                {cust.latestOrderDate > 0 && (
-                  <div className="mt-3 pt-2.5 border-t border-gray-50 flex justify-between items-center text-[10px] text-gray-400 font-sans">
-                    <span>آخر نشاط:</span>
-                    <span>
-                      {!isNaN(new Date(cust.latestOrderDate).getTime())
-                        ? new Date(cust.latestOrderDate).toLocaleDateString('ar-SA')
-                        : 'غير محدد'}
-                    </span>
-                  </div>
-                )}
-
-                <div className="mt-3 space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => onViewCustomer?.(cust.name, cust.phone, cust.profile || undefined)}
-                    className="w-full flex items-center justify-center gap-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 py-2 rounded-xl text-xs font-sans font-bold transition-colors cursor-pointer border border-indigo-100"
-                    title="عرض سجل الزبون الكامل، بطاقة QR، تقرير الصيانة، والرسائل"
-                  >
-                    <QrCode className="w-3.5 h-3.5" />
-                    <span>ملف الزبون والـ QR والأجهزة</span>
-                  </button>
-
-                  {cust.phone && (
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => openWhatsApp(cust.phone)}
-                        className="flex-1 flex items-center justify-center gap-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 py-2 rounded-xl text-xs font-sans font-bold transition-colors cursor-pointer"
-                      >
-                        <MessageSquare className="w-3.5 h-3.5" />
-                        مراسلة
-                      </button>
-                      <a
-                        href={`tel:${cust.phone}`}
-                        className="flex-1 flex items-center justify-center gap-1.5 bg-gray-50 hover:bg-gray-100 text-gray-700 py-2 rounded-xl text-xs font-sans font-bold transition-colors"
-                      >
-                        <PhoneCall className="w-3.5 h-3.5" />
-                        اتصال
-                      </a>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
+              cust={cust}
+              isCopied={copiedId === cust.id}
+              onViewCustomer={onViewCustomer}
+              onDelete={handleDeleteCustomerClick}
+              onCopy={handleCopyBarcode}
+              onPrint={handlePrintCustomerCard}
+              onWhatsApp={openWhatsApp}
+            />
           ))}
         </div>
         {visibleCount < mergedCustomers.length && (
@@ -813,6 +867,6 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       )}
     </div>
   );
-};
+});
 
 export default ContactsView;

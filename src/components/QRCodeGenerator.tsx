@@ -15,7 +15,45 @@ interface QRCodeProps {
   showModeBadge?: boolean;
 }
 
-export const QRCodeGenerator: React.FC<QRCodeProps> = ({
+type CachedQrData = ReturnType<typeof createAutoOrAlphanumericQr> & {
+  path: string;
+  totalModules: number;
+};
+
+const QR_SVG_CACHE = new Map<string, CachedQrData>();
+const QR_CACHE_MAX = 400;
+
+function getCachedQrData(
+  value: string,
+  mode: 'auto' | 'alphanumeric',
+  errorCorrectionLevel: 'L' | 'M' | 'Q' | 'H',
+  marginModules: number
+): CachedQrData | null {
+  const key = `${mode}|${errorCorrectionLevel}|${marginModules}|${value}`;
+  const hit = QR_SVG_CACHE.get(key);
+  if (hit) return hit;
+
+  try {
+    const matrix = createAutoOrAlphanumericQr(value, mode, errorCorrectionLevel);
+    const path = buildQrSvgPath(matrix.data, matrix.size);
+    const totalModules = matrix.size + marginModules * 2;
+    const result: CachedQrData = {
+      ...matrix,
+      path,
+      totalModules,
+    };
+    if (QR_SVG_CACHE.size >= QR_CACHE_MAX) {
+      const oldestKey = QR_SVG_CACHE.keys().next().value;
+      if (oldestKey !== undefined) QR_SVG_CACHE.delete(oldestKey);
+    }
+    QR_SVG_CACHE.set(key, result);
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+export const QRCodeGenerator: React.FC<QRCodeProps> = React.memo(({
   value,
   size = 120,
   compact = false,
@@ -27,20 +65,10 @@ export const QRCodeGenerator: React.FC<QRCodeProps> = ({
 }) => {
   const pixelSize = Math.max(40, Math.round(size));
 
-  const qrData = useMemo(() => {
-    try {
-      const matrix = createAutoOrAlphanumericQr(value, mode, errorCorrectionLevel);
-      const path = buildQrSvgPath(matrix.data, matrix.size);
-      const totalModules = matrix.size + marginModules * 2;
-      return {
-        ...matrix,
-        path,
-        totalModules,
-      };
-    } catch {
-      return null;
-    }
-  }, [value, mode, errorCorrectionLevel, marginModules]);
+  const qrData = useMemo(
+    () => getCachedQrData(value, mode, errorCorrectionLevel, marginModules),
+    [value, mode, errorCorrectionLevel, marginModules]
+  );
 
   if (!qrData) return null;
 
@@ -91,4 +119,4 @@ export const QRCodeGenerator: React.FC<QRCodeProps> = ({
       )}
     </div>
   );
-};
+});

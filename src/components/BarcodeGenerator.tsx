@@ -26,7 +26,74 @@ interface BarcodeGeneratorProps {
   marginModules?: number;
 }
 
-export const BarcodeGenerator: React.FC<BarcodeGeneratorProps> = ({
+interface CachedBarcodeQrData {
+  totalModules: number;
+  marginModules: number;
+  pathData: string;
+  encoded: string;
+  version: number;
+  mode: string;
+}
+
+const BARCODE_QR_CACHE = new Map<string, CachedBarcodeQrData>();
+const BARCODE_CACHE_MAX = 400;
+
+function getCachedBarcodeQrData(
+  value: string,
+  qrContent: string | undefined,
+  marginModules: number
+): CachedBarcodeQrData | null {
+  const richPayload = (qrContent || '').trim();
+  const key = `${marginModules}|${richPayload || `V:${value}`}`;
+  const hit = BARCODE_QR_CACHE.get(key);
+  if (hit) return hit;
+
+  try {
+    let qr: ReturnType<typeof createAutoOrAlphanumericQr>;
+    if (richPayload) {
+      const upperRich = richPayload.toUpperCase();
+      const useAlphaRich = isValidQrAlphanumeric(upperRich);
+      qr = createAutoOrAlphanumericQr(
+        useAlphaRich ? upperRich : richPayload,
+        useAlphaRich ? 'alphanumeric' : 'auto',
+        useAlphaRich ? 'M' : 'L'
+      );
+    } else {
+      const normalized = String(value || '').trim().toUpperCase();
+      const cleanAlpha = sanitizeQrAlphanumeric(normalized, false);
+      const useAlpha = isValidQrAlphanumeric(cleanAlpha) && cleanAlpha.length > 0;
+      const targetValue = useAlpha ? cleanAlpha : (normalized || 'TEC0000');
+      qr = createAutoOrAlphanumericQr(
+        targetValue,
+        useAlpha ? 'alphanumeric' : 'auto',
+        'M'
+      );
+    }
+
+    const safeMarginModules = Math.max(0, marginModules);
+    const totalModules = qr.size + safeMarginModules * 2;
+    const pathData = buildQrSvgPath(qr.data, qr.size);
+    const result: CachedBarcodeQrData = {
+      totalModules,
+      marginModules: safeMarginModules,
+      pathData,
+      encoded: qr.value,
+      version: qr.version,
+      mode: qr.mode,
+    };
+    if (BARCODE_QR_CACHE.size >= BARCODE_CACHE_MAX) {
+      const oldestKey = BARCODE_QR_CACHE.keys().next().value;
+      if (oldestKey !== undefined) BARCODE_QR_CACHE.delete(oldestKey);
+    }
+    BARCODE_QR_CACHE.set(key, result);
+    return result;
+  } catch (err) {
+    console.error('QR generation failed in BarcodeGenerator:', err);
+    return null;
+  }
+}
+
+export const BarcodeGenerator: React.FC<BarcodeGeneratorProps> = React.memo(({
   value,
   qrContent,
   height = 50,
@@ -50,47 +117,10 @@ export const BarcodeGenerator: React.FC<BarcodeGeneratorProps> = ({
     });
   }, [height, physicalHeightMm, maxWidthMm, targetQrMm]);
 
-  const qrData = useMemo(() => {
-    const richPayload = (qrContent || '').trim();
-
-    try {
-      let qr: ReturnType<typeof createAutoOrAlphanumericQr>;
-      if (richPayload) {
-        const upperRich = richPayload.toUpperCase();
-        const useAlphaRich = isValidQrAlphanumeric(upperRich);
-        qr = createAutoOrAlphanumericQr(
-          useAlphaRich ? upperRich : richPayload,
-          useAlphaRich ? 'alphanumeric' : 'auto',
-          useAlphaRich ? 'M' : 'L'
-        );
-      } else {
-        const normalized = String(value || '').trim().toUpperCase();
-        const cleanAlpha = sanitizeQrAlphanumeric(normalized, false);
-        const useAlpha = isValidQrAlphanumeric(cleanAlpha) && cleanAlpha.length > 0;
-        const targetValue = useAlpha ? cleanAlpha : (normalized || 'TEC0000');
-        qr = createAutoOrAlphanumericQr(
-          targetValue,
-          useAlpha ? 'alphanumeric' : 'auto',
-          'M'
-        );
-      }
-
-      const safeMarginModules = Math.max(0, marginModules);
-      const totalModules = qr.size + safeMarginModules * 2;
-      const pathData = buildQrSvgPath(qr.data, qr.size);
-      return {
-        totalModules,
-        marginModules: safeMarginModules,
-        pathData,
-        encoded: qr.value,
-        version: qr.version,
-        mode: qr.mode,
-      };
-    } catch (err) {
-      console.error('QR generation failed in BarcodeGenerator:', err);
-      return null;
-    }
-  }, [value, qrContent, marginModules]);
+  const qrData = useMemo(
+    () => getCachedBarcodeQrData(value, qrContent, marginModules),
+    [value, qrContent, marginModules]
+  );
 
   return (
     <div className={`inline-flex flex-col items-center justify-center max-w-full bg-white ${className}`}>
@@ -137,4 +167,4 @@ export const BarcodeGenerator: React.FC<BarcodeGeneratorProps> = ({
       )}
     </div>
   );
-};
+});

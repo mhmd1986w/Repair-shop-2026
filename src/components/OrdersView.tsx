@@ -1,11 +1,9 @@
-import React, { useState, useEffect, useRef, useMemo, useDeferredValue } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useDeferredValue, Suspense, lazy } from 'react';
 import { MaintenanceOrder, DeviceStatus, NotificationTemplate, AppUser, isContactOrder, MaintenancePhoto, CustomerProfile, CustomNotificationVariable, StatusHistorySnapshot } from '../types';
 import { QRCodeGenerator } from './QRCodeGenerator';
 import { BarcodeGenerator } from './BarcodeGenerator';
 import JsBarcode from 'jsbarcode';
 import { LabelPrintView } from './LabelPrintView';
-import { PreNotificationModal } from './PreNotificationModal';
-import { CameraCaptureModal } from './CameraCaptureModal';
 import { MaintenanceMediaGallery } from './MaintenanceMediaGallery';
 import { StatusSnapshotBadges } from './StatusSnapshotBadges';
 import { repairGarbledContactName } from '../utils/vcfParser';
@@ -79,7 +77,6 @@ import {
   renderVerticalOrderIdSvg,
   FIXED_LABEL_PAPER_SIZE
 } from '../utils/labelDesigner';
-import { LabelDesigner } from './LabelDesigner';
 import {
   getStoredReceiptLayout,
   ReceiptLayoutConfig,
@@ -88,11 +85,23 @@ import {
   getResponsiveReceiptFontSize,
   getReceiptAlignmentClass
 } from '../utils/receiptDesigner';
-import { ReceiptDesigner } from './ReceiptDesigner';
 import { formatNotification, getWhatsAppLink, openWhatsAppDirectly, openSmsDirectly, getWhatsAppWebLink, getWhatsAppNativeLink, buildStatusHistorySnapshot, getOrderFinancials, getStatusArabicLabel, sanitizeCustomVariables } from '../lib/notifications';
 import { printPureContent, printHtmlViaIframe } from '../lib/printUtils';
 import { checkMicrophonePermission, requestMicrophonePermission } from '../utils/microphonePermissions';
 import { buildTrackingUrl } from '../utils/appDomain';
+
+const PreNotificationModal = lazy(() =>
+  import('./PreNotificationModal').then((m) => ({ default: m.PreNotificationModal }))
+);
+const CameraCaptureModal = lazy(() =>
+  import('./CameraCaptureModal').then((m) => ({ default: m.CameraCaptureModal }))
+);
+const LabelDesigner = lazy(() =>
+  import('./LabelDesigner').then((m) => ({ default: m.LabelDesigner }))
+);
+const ReceiptDesigner = lazy(() =>
+  import('./ReceiptDesigner').then((m) => ({ default: m.ReceiptDesigner }))
+);
 
 interface OrdersViewProps {
   orders: MaintenanceOrder[];
@@ -116,9 +125,10 @@ interface OrdersViewProps {
   onClearInitialOpenAddModal?: () => void;
   initialPrefillCustomer?: { name: string; phone: string } | null;
   onClearInitialPrefillCustomer?: () => void;
+  settingsVersion?: number;
 }
 
-export const OrdersView: React.FC<OrdersViewProps> = ({
+export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
   orders,
   customers = [],
   viewType = 'all',
@@ -139,7 +149,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   initialOpenAddModal,
   onClearInitialOpenAddModal,
   initialPrefillCustomer,
-  onClearInitialPrefillCustomer
+  onClearInitialPrefillCustomer,
+  settingsVersion,
 }) => {
   const canAdd = currentUser?.permissions ? currentUser.permissions.add_orders : true;
   const canEdit = currentUser?.permissions ? currentUser.permissions.edit_orders : true;
@@ -485,7 +496,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     return () => {
       window.removeEventListener('storage', handleStorageChange);
     };
-  }, [showPrintLabel]);
+  }, [settingsVersion]);
 
   // Helper to load default printers from localStorage
   const getDefaultPrinter = (forType: 'invoices' | 'labels') => {
@@ -1548,13 +1559,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   // Filters calculation (memoized to avoid recomputing on every state update)
   const filteredOrders = useMemo(() => {
     const q = deferredSearchTerm.trim().toLowerCase();
+    const hasSearchDigits = q ? /\d/.test(q) : false;
     return orders.filter(order => {
       if (isContactOrder(order)) return false; // Exclude contacts from the maintenance list
       const matchesSearch =
         !q ||
         (order.customerName || '').toLowerCase().includes(q) ||
         (order.customerPhone || '').toLowerCase().includes(q) ||
-        phonesMatch(order.customerPhone, deferredSearchTerm) ||
+        (hasSearchDigits && phonesMatch(order.customerPhone, deferredSearchTerm)) ||
         (order.id || '').toLowerCase().includes(q) ||
         (order.brandModel || '').toLowerCase().includes(q) ||
         (order.serialNumber && order.serialNumber.toLowerCase().includes(q)) ||
@@ -2298,20 +2310,22 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
             {showFullLabelDesignerInModal ? (
               <div className="animate-in fade-in duration-200">
-                <LabelDesigner 
-                  mockOrder={{
-                    id: showPrintLabel.id,
-                    customerName: showPrintLabel.customerName,
-                    customerPhone: showPrintLabel.customerPhone,
-                    brandModel: showPrintLabel.brandModel,
-                    faultDescription: showPrintLabel.faultDescription,
-                    estimatedCost: showPrintLabel.estimatedCost,
-                    actualCost: showPrintLabel.actualCost,
-                    currency: showPrintLabel.currency,
-                    createdAt: showPrintLabel.createdAt
-                  }}
-                  onLayoutChange={(newCfg) => setLabelModalLayout(newCfg)}
-                />
+                <Suspense fallback={<div className="py-12 text-center text-xs text-gray-400 font-bold">جاري تحميل مصمم الملصق...</div>}>
+                  <LabelDesigner 
+                    mockOrder={{
+                      id: showPrintLabel.id,
+                      customerName: showPrintLabel.customerName,
+                      customerPhone: showPrintLabel.customerPhone,
+                      brandModel: showPrintLabel.brandModel,
+                      faultDescription: showPrintLabel.faultDescription,
+                      estimatedCost: showPrintLabel.estimatedCost,
+                      actualCost: showPrintLabel.actualCost,
+                      currency: showPrintLabel.currency,
+                      createdAt: showPrintLabel.createdAt
+                    }}
+                    onLayoutChange={(newCfg) => setLabelModalLayout(newCfg)}
+                  />
+                </Suspense>
               </div>
             ) : (
               <>
@@ -2972,20 +2986,22 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
             {showFullReceiptDesignerInModal ? (
               <div className="animate-in fade-in duration-200 text-right no-print">
-                <ReceiptDesigner
-                  mockOrder={{
-                    id: showCustomerTicket.id,
-                    customerName: showCustomerTicket.customerName,
-                    customerPhone: showCustomerTicket.customerPhone,
-                    deviceType: showCustomerTicket.deviceType,
-                    brandModel: showCustomerTicket.brandModel,
-                    faultDescription: showCustomerTicket.faultDescription,
-                    estimatedCost: showCustomerTicket.estimatedCost,
-                    advancePayment: showCustomerTicket.advancePayment,
-                    createdAt: showCustomerTicket.createdAt
-                  }}
-                  onLayoutChange={(newLayout) => setReceiptModalLayout(newLayout)}
-                />
+                <Suspense fallback={<div className="py-12 text-center text-xs text-gray-400 font-bold">جاري تحميل مصمم الإيصال...</div>}>
+                  <ReceiptDesigner
+                    mockOrder={{
+                      id: showCustomerTicket.id,
+                      customerName: showCustomerTicket.customerName,
+                      customerPhone: showCustomerTicket.customerPhone,
+                      deviceType: showCustomerTicket.deviceType,
+                      brandModel: showCustomerTicket.brandModel,
+                      faultDescription: showCustomerTicket.faultDescription,
+                      estimatedCost: showCustomerTicket.estimatedCost,
+                      advancePayment: showCustomerTicket.advancePayment,
+                      createdAt: showCustomerTicket.createdAt
+                    }}
+                    onLayoutChange={(newLayout) => setReceiptModalLayout(newLayout)}
+                  />
+                </Suspense>
               </div>
             ) : (
               /* Printable Receipt Sheet - responsive & tight-fit boxes */
@@ -4023,7 +4039,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       )}
 
       {preNotificationTarget && (
-        <PreNotificationModal
+        <Suspense fallback={null}>
+          <PreNotificationModal
           isOpen={true}
           order={preNotificationTarget.order}
           targetStatus={preNotificationTarget.targetStatus}
@@ -4077,7 +4094,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               }
             }
           }}
-        />
+          />
+        </Suspense>
       )}
 
       {whatsappModal && (
@@ -4308,31 +4326,34 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
       {/* Camera Capture Modal for Documenting Maintenance Stages & Faults */}
       {cameraModalTarget && (
-        <CameraCaptureModal
-          orderId={cameraModalTarget.orderId}
-          customerName={cameraModalTarget.customerName}
-          deviceModel={cameraModalTarget.deviceModel}
-          defaultStage={cameraModalTarget.defaultStage}
-          onPhotoCaptured={(newPhoto) => {
-            if (cameraModalTarget.isForForm) {
-              setFormPhotos(prev => [newPhoto, ...prev]);
-            } else if (selectedOrder) {
-              const updatedPhotos = [newPhoto, ...(selectedOrder.photos || [])];
-              const updatedOrder: MaintenanceOrder = {
-                ...selectedOrder,
-                photos: updatedPhotos,
-                updatedAt: Date.now()
-              };
-              onSaveOrder(updatedOrder);
-              setSelectedOrder(updatedOrder);
-            }
-            setCameraModalTarget(null);
-          }}
-          onClose={() => setCameraModalTarget(null)}
-        />
+        <Suspense fallback={null}>
+          <CameraCaptureModal
+            orderId={cameraModalTarget.orderId}
+            customerName={cameraModalTarget.customerName}
+            deviceModel={cameraModalTarget.deviceModel}
+            defaultStage={cameraModalTarget.defaultStage}
+            onPhotoCaptured={(newPhoto) => {
+              if (cameraModalTarget.isForForm) {
+                setFormPhotos(prev => [newPhoto, ...prev]);
+              } else if (selectedOrder) {
+                const updatedPhotos = [newPhoto, ...(selectedOrder.photos || [])];
+                const updatedOrder: MaintenanceOrder = {
+                  ...selectedOrder,
+                  photos: updatedPhotos,
+                  updatedAt: Date.now()
+                };
+                onSaveOrder(updatedOrder);
+                setSelectedOrder(updatedOrder);
+              }
+              setCameraModalTarget(null);
+            }}
+            onClose={() => setCameraModalTarget(null)}
+          />
+        </Suspense>
       )}
 
     </div>
   );
-};
+});
+OrdersView.displayName = 'OrdersView';
 export default OrdersView;

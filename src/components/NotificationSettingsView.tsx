@@ -1,23 +1,24 @@
-import React, { useState, useEffect, useMemo, useDeferredValue } from 'react';
+import React, { useState, useEffect, useMemo, useDeferredValue, Suspense, lazy, startTransition } from 'react';
 import { NotificationTemplate, NotificationLog, DeviceStatus, MaintenanceOrder, AppUser } from '../types';
 import { dbService, logoutUser } from '../lib/firebase';
 import { COUNTRIES_LIST } from '../utils/countries';
 import * as XLSX from 'xlsx';
 import { saveFileToDevice, excelWorkbookToBlob } from '../utils/fileSaver';
-import { BackupModal } from './BackupModal';
-import { NamesBackupModal } from './NamesBackupModal';
-import { OrdersBackupModal } from './OrdersBackupModal';
-import { LogsBackupModal } from './LogsBackupModal';
-import { SettingsBackupModal } from './SettingsBackupModal';
-import { ClearDataModal } from './ClearDataModal';
 import { FileSpreadsheet } from 'lucide-react';
 import { QRCodeGenerator } from './QRCodeGenerator';
 import { BarcodeGenerator } from './BarcodeGenerator';
 import { DEFAULT_BARCODE_PREFIX, sanitizeBarcodePrefix, formatDateTimeForBarcode, formatCountryDateTime24h, formatCountryDateYmd, resolveCountryTimeZone, generateBarcodeId, parseBarcodeId } from '../utils/barcode';
 import { PrintFormatToolbar } from './PrintFormatToolbar';
 import { PrintFormatConfig, getStoredReceiptFormat, getStoredLabelFormat, ARABIC_FONTS, RECEIPT_FONT_SIZES, LABEL_FONT_SIZES } from '../utils/printFormatting';
-import { LabelDesigner } from './LabelDesigner';
-import { ReceiptDesigner } from './ReceiptDesigner';
+
+const BackupModal = lazy(() => import('./BackupModal').then((m) => ({ default: m.BackupModal })));
+const NamesBackupModal = lazy(() => import('./NamesBackupModal').then((m) => ({ default: m.NamesBackupModal })));
+const OrdersBackupModal = lazy(() => import('./OrdersBackupModal').then((m) => ({ default: m.OrdersBackupModal })));
+const LogsBackupModal = lazy(() => import('./LogsBackupModal').then((m) => ({ default: m.LogsBackupModal })));
+const SettingsBackupModal = lazy(() => import('./SettingsBackupModal').then((m) => ({ default: m.SettingsBackupModal })));
+const ClearDataModal = lazy(() => import('./ClearDataModal').then((m) => ({ default: m.ClearDataModal })));
+const LabelDesigner = lazy(() => import('./LabelDesigner').then((m) => ({ default: m.LabelDesigner })));
+const ReceiptDesigner = lazy(() => import('./ReceiptDesigner').then((m) => ({ default: m.ReceiptDesigner })));
 import {
   getStoredLabelLayout,
   getLabelPreviewMetrics,
@@ -121,7 +122,7 @@ interface NotificationSettingsViewProps {
   onForceSync?: () => Promise<void>;
 }
 
-export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> = ({
+export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> = React.memo(({
   templates,
   notificationLogs,
   onSaveTemplate,
@@ -893,8 +894,19 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
     setSystemStorageInfo(prev => ({ ...prev, usedBytes: total }));
   }, [activeTab, orders, templates, notificationLogs, printers]);
 
-  // Group orders by customer phone number to find unique names
+  // Lightweight count of unique customer phones for the sidebar badge
+  const customersCount = useMemo(() => {
+    const phones = new Set<string>();
+    for (let i = 0; i < orders.length; i++) {
+      const phone = (orders[i].customerPhone || '').trim();
+      if (phone) phones.add(phone);
+    }
+    return phones.size;
+  }, [orders]);
+
+  // Group orders by customer phone number only when the Names or Files sub-tab needs full customer records
   const customers = useMemo(() => {
+    if (activeTab !== 'names' && activeTab !== 'files') return [];
     const map = new Map<string, {
       phone: string;
       name: string;
@@ -938,7 +950,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
     });
 
     return Array.from(map.values());
-  }, [orders]);
+  }, [orders, activeTab]);
 
   const deferredCustomerSearch = useDeferredValue(customerSearch);
   const [visibleSettingsCustomersCount, setVisibleSettingsCustomersCount] = useState(40);
@@ -951,8 +963,8 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
     if (!deferredCustomerSearch.trim()) return customers;
     const search = deferredCustomerSearch.toLowerCase();
     return customers.filter(c => 
-      c.name.toLowerCase().includes(search) || 
-      c.phone.includes(search)
+      (c.name || '').toLowerCase().includes(search) || 
+      (c.phone || '').includes(search)
     );
   }, [customers, deferredCustomerSearch]);
 
@@ -2636,7 +2648,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
           </div>
 
           <button
-            onClick={() => setActiveTab('center_info')}
+            onClick={() => startTransition(() => setActiveTab('center_info'))}
             className={`w-full flex items-center gap-3 px-3.5 py-3 rounded-2xl text-xs font-sans font-bold transition-all text-right ${
               activeTab === 'center_info'
                 ? 'bg-teal-50 text-teal-800  border border-teal-100/30'
@@ -2649,7 +2661,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
 
 
           <button
-            onClick={() => setActiveTab('templates')}
+            onClick={() => startTransition(() => setActiveTab('templates'))}
             className={`w-full flex items-center gap-3 px-3.5 py-3 rounded-2xl text-xs font-sans font-bold transition-all text-right ${
               activeTab === 'templates'
                 ? 'bg-teal-50 text-teal-800  border border-teal-100/30'
@@ -2662,7 +2674,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
 
 
           <button
-            onClick={() => setActiveTab('printers')}
+            onClick={() => startTransition(() => setActiveTab('printers'))}
             className={`w-full flex items-center gap-3 px-3.5 py-3 rounded-2xl text-xs font-sans font-bold transition-all text-right ${
               activeTab === 'printers'
                 ? 'bg-teal-50 text-teal-800  border border-teal-100/30'
@@ -2674,7 +2686,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
           </button>
 
           <button
-            onClick={() => setActiveTab('names')}
+            onClick={() => startTransition(() => setActiveTab('names'))}
             className={`w-full flex items-center gap-3 px-3.5 py-3 rounded-2xl text-xs font-sans font-bold transition-all text-right ${
               activeTab === 'names'
                 ? 'bg-teal-50 text-teal-800  border border-teal-100/30'
@@ -2682,11 +2694,11 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
             }`}
           >
             <Users className="w-4 h-4 shrink-0 text-teal-600" />
-            <div className="font-extrabold text-[13px]">جهات اتصال العملاء ({customers.length})</div>
+            <div className="font-extrabold text-[13px]">جهات اتصال العملاء ({customersCount})</div>
           </button>
 
           <button
-            onClick={() => setActiveTab('files')}
+            onClick={() => startTransition(() => setActiveTab('files'))}
             className={`w-full flex items-center gap-3 px-3.5 py-3 rounded-2xl text-xs font-sans font-bold transition-all text-right ${
               activeTab === 'files'
                 ? 'bg-teal-50 text-teal-800  border border-teal-100/30'
@@ -2925,13 +2937,17 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
 
           {printerSubTab === 'receipt' && (
             <div className="space-y-6 animate-in fade-in duration-200">
-              <ReceiptDesigner />
+              <Suspense fallback={<div className="py-12 text-center text-xs text-gray-400 font-bold">جاري تحميل مصمم الإيصال...</div>}>
+                <ReceiptDesigner />
+              </Suspense>
             </div>
           )}
 
         {printerSubTab === 'label' && (
           <div className="space-y-6 animate-in fade-in duration-200">
-            <LabelDesigner />
+            <Suspense fallback={<div className="py-12 text-center text-xs text-gray-400 font-bold">جاري تحميل مصمم الملصق...</div>}>
+              <LabelDesigner />
+            </Suspense>
             
             {/* Test Print Modal Trigger Card */}
             <div className="bg-white rounded-3xl border border-gray-100 p-6 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-sm">
@@ -4120,10 +4136,12 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       )}
       
       {showBackupModal && (
-        <BackupModal 
-          onClose={() => setShowBackupModal(false)} 
-          onSuccess={() => setShowBackupModal(false)}
-        />
+        <Suspense fallback={null}>
+          <BackupModal 
+            onClose={() => setShowBackupModal(false)} 
+            onSuccess={() => setShowBackupModal(false)}
+          />
+        </Suspense>
       )}
 
       {confirmDialog.isOpen && (
@@ -4169,51 +4187,54 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
 
 
 
-      {showClearDataModal && (
-        <ClearDataModal 
-          onClose={() => setShowClearDataModal(false)} 
-          onClearAllOrders={onClearAllOrders}
-          onClearLogs={onClearLogs}
-          onClearNames={onClearNames}
-        />
-      )}
-      {showSettingsBackupModal && (
-        <SettingsBackupModal 
-          onClose={() => setShowSettingsBackupModal(false)} 
-          onSuccess={() => setShowSettingsBackupModal(false)}
-        />
-      )}
-      {showLogsBackupModal && (
-        <LogsBackupModal 
-          onClose={() => setShowLogsBackupModal(false)} 
-          onSuccess={async () => {
-            if (onRefreshData) await onRefreshData();
-            setShowLogsBackupModal(false);
-          }}
-        />
-      )}
+      <Suspense fallback={null}>
+        {showClearDataModal && (
+          <ClearDataModal 
+            onClose={() => setShowClearDataModal(false)} 
+            onClearAllOrders={onClearAllOrders}
+            onClearLogs={onClearLogs}
+            onClearNames={onClearNames}
+          />
+        )}
+        {showSettingsBackupModal && (
+          <SettingsBackupModal 
+            onClose={() => setShowSettingsBackupModal(false)} 
+            onSuccess={() => setShowSettingsBackupModal(false)}
+          />
+        )}
+        {showLogsBackupModal && (
+          <LogsBackupModal 
+            onClose={() => setShowLogsBackupModal(false)} 
+            onSuccess={async () => {
+              if (onRefreshData) await onRefreshData();
+              setShowLogsBackupModal(false);
+            }}
+          />
+        )}
 
-      {showOrdersBackupModal && (
-        <OrdersBackupModal 
-          onClose={() => setShowOrdersBackupModal(false)} 
-          onSuccess={async () => {
-            if (onRefreshData) await onRefreshData();
-            setShowOrdersBackupModal(false);
-          }}
-        />
-      )}
+        {showOrdersBackupModal && (
+          <OrdersBackupModal 
+            onClose={() => setShowOrdersBackupModal(false)} 
+            onSuccess={async () => {
+              if (onRefreshData) await onRefreshData();
+              setShowOrdersBackupModal(false);
+            }}
+          />
+        )}
 
-      {showNamesBackupModal && (
-        <NamesBackupModal 
-          onClose={() => setShowNamesBackupModal(false)} 
-          onSuccess={async () => {
-            if (onRefreshData) await onRefreshData();
-            setShowNamesBackupModal(false);
-          }}
-        />
-      )}
+        {showNamesBackupModal && (
+          <NamesBackupModal 
+            onClose={() => setShowNamesBackupModal(false)} 
+            onSuccess={async () => {
+              if (onRefreshData) await onRefreshData();
+              setShowNamesBackupModal(false);
+            }}
+          />
+        )}
+      </Suspense>
 
     </div>
   );
-};
+});
+NotificationSettingsView.displayName = 'NotificationSettingsView';
 export default NotificationSettingsView;

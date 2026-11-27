@@ -33,6 +33,33 @@ export default defineConfig(() => {
         'html5-qrcode/third_party/zxing-js.umd',
       ],
     },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return;
+            if (id.includes('react-dom') || id.includes('/react/') || id.includes('scheduler')) {
+              return 'react-vendor';
+            }
+            if (id.includes('firebase')) {
+              return 'firebase-vendor';
+            }
+            if (id.includes('xlsx')) {
+              return 'xlsx-vendor';
+            }
+            if (id.includes('jspdf') || id.includes('html-to-image')) {
+              return 'export-vendor';
+            }
+            if (id.includes('html5-qrcode') || id.includes('zxing')) {
+              return 'scanner-vendor';
+            }
+            if (id.includes('lucide-react')) {
+              return 'icons-vendor';
+            }
+          },
+        },
+      },
+    },
     server: {
       port: 3000,
       host: '0.0.0.0',

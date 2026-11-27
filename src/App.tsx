@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, Suspense, lazy } from 'react';
 import { MaintenanceOrder, DeviceStatus, NotificationTemplate, NotificationLog, AppUser, CustomerProfile, StatusHistorySnapshot, isContactOrder } from './types';
 import { 
   dbService, 
@@ -16,15 +16,50 @@ import {
 import { DEFAULT_TEMPLATES, formatNotification, getWhatsAppLink, openWhatsAppDirectly, openSmsDirectly, buildStatusHistorySnapshot } from './lib/notifications';
 import { initializeLocalDatabase } from './lib/seed';
 
-// Import Views
+// Eager default landing view for instant first paint
 import DashboardView from './components/DashboardView';
-import OrdersView from './components/OrdersView';
-import NotificationSettingsView from './components/NotificationSettingsView';
-import DeliverDeviceModal, { DeliveryConfirmPayload } from './components/DeliverDeviceModal';
-import { ContactsView } from './components/ContactsView';
-import { LogsView } from './components/LogsView';
-import { ScannerModal } from "./components/ScannerModal";
-import { CustomerProfileModal } from './components/CustomerProfileModal';
+import type { DeliveryConfirmPayload } from './components/DeliverDeviceModal';
+
+// Code-split secondary views with prefetch helpers
+const loadOrdersView = () => import('./components/OrdersView');
+const loadContactsView = () => import('./components/ContactsView');
+const loadLogsView = () => import('./components/LogsView');
+const loadNotificationSettingsView = () => import('./components/NotificationSettingsView');
+
+const OrdersView = lazy(loadOrdersView);
+const ContactsView = lazy(loadContactsView);
+const LogsView = lazy(loadLogsView);
+const NotificationSettingsView = lazy(loadNotificationSettingsView);
+
+// Code-split heavy on-demand modals (scanner brings 1.1MB zxing-js)
+const ScannerModal = lazy(() =>
+  import('./components/ScannerModal').then((m) => ({ default: m.ScannerModal }))
+);
+const CustomerProfileModal = lazy(() =>
+  import('./components/CustomerProfileModal').then((m) => ({ default: m.CustomerProfileModal }))
+);
+const DeliverDeviceModal = lazy(() => import('./components/DeliverDeviceModal'));
+
+type AppTab = 'dashboard' | 'orders' | 'completed' | 'notifications' | 'contacts' | 'logs';
+
+// Keeps visited tabs mounted and freezes background tabs from re-rendering while hidden
+const KeepAliveTab = React.memo(
+  ({ isActive, children }: { isActive: boolean; children: React.ReactNode }) => (
+    <div className={isActive ? 'block' : 'hidden'} aria-hidden={!isActive}>
+      {children}
+    </div>
+  ),
+  (prev, next) => !prev.isActive && !next.isActive
+);
+KeepAliveTab.displayName = 'KeepAliveTab';
+
+const TabLoadingFallback: React.FC = () => (
+  <div className="flex flex-col items-center justify-center py-20" dir="rtl">
+    <div className="w-9 h-9 border-3 border-teal-600 border-t-transparent rounded-full animate-spin" />
+    <p className="text-gray-400 font-sans mt-3 font-bold text-xs">جاري فتح القسم...</p>
+  </div>
+);
+
 import { extractScannedBarcodeId } from './utils/barcode';
 import {
   reconcileCustomersAndOrders,
@@ -84,7 +119,19 @@ export { COUNTRIES_LIST };
 export type { CountryConfig };
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'orders' | 'completed' | 'notifications' | 'contacts' | 'logs'>('dashboard');
+  const [activeTab, setActiveTab] = useState<AppTab>('dashboard');
+  const [visitedTabs, setVisitedTabs] = useState<Set<AppTab>>(() => new Set<AppTab>(['dashboard']));
+  const [settingsVersion, setSettingsVersion] = useState<number>(0);
+
+  const navigateToTab = useCallback((tab: AppTab) => {
+    setVisitedTabs((prev) => {
+      if (prev.has(tab)) return prev;
+      const next = new Set(prev);
+      next.add(tab);
+      return next;
+    });
+    setActiveTab(tab);
+  }, []);
   
   // App state
   const [orders, setOrders] = useState<MaintenanceOrder[]>([]);
@@ -460,9 +507,12 @@ export default function App() {
       setCenterName(localStorage.getItem('centerName') || 'TECHNO');
       setCenterLogo(localStorage.getItem('centerLogo') || '');
       setAppUrl(getEffectiveAppUrl());
+      setSettingsVersion((v) => v + 1);
       const isAuthLocal = typeof localStorage !== 'undefined' && localStorage.getItem('isAppAuthenticated') === 'true';
       const isAuthSession = typeof sessionStorage !== 'undefined' && sessionStorage.getItem('isAppAuthenticated') === 'true';
-      const isAuth = isAuthLocal || isAuthSession;
+      const hasUser = (typeof localStorage !== 'undefined' && !!localStorage.getItem('appCurrentUser')) ||
+                      (typeof sessionStorage !== 'undefined' && !!sessionStorage.getItem('appCurrentUser'));
+      const isAuth = (isAuthLocal || isAuthSession) && hasUser;
       setIsAuthenticated(isAuth);
       if (isAuth) {
         try {
@@ -495,7 +545,7 @@ export default function App() {
     const trackId = searchParams.get('track') || searchParams.get('tracking') || searchParams.get('id');
     if (trackId && !customerQueryCode) {
       setOrdersSearchTerm(trackId.toUpperCase());
-      setActiveTab('orders');
+      navigateToTab('orders');
     }
 
     // Load initial data
@@ -594,13 +644,88 @@ export default function App() {
     }
   };
 
+  // Idle-prefetch secondary view chunks after initial render so first-time tab opens are instant
+  useEffect(() => {
+    if (!isAuthenticated || loading) return;
+    let cancelled = false;
+    const warmChunks = () => {
+      if (cancelled) return;
+      loadOrdersView().catch(() => {});
+      loadContactsView().catch(() => {});
+      loadLogsView().catch(() => {});
+      loadNotificationSettingsView().catch(() => {});
+    };
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    let idleId: number | null = null;
+    const timer = window.setTimeout(() => {
+      if (typeof w.requestIdleCallback === 'function') {
+        idleId = w.requestIdleCallback(warmChunks, { timeout: 2500 });
+      } else {
+        warmChunks();
+      }
+    }, 800);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      if (idleId !== null && typeof w.cancelIdleCallback === 'function') {
+        w.cancelIdleCallback(idleId);
+      }
+    };
+  }, [isAuthenticated, loading]);
+
   const loadAllData = async () => {
     const seq = ++loadSeqRef.current;
-    setLoading(true);
+
+    // Instant local-first hydration: paint cached local data immediately before waiting on network sync
+    let hydratedLocally = false;
+    try {
+      const localOrders = LocalStorageDB.getCollection('orders') as MaintenanceOrder[];
+      const localCustomers = LocalStorageDB.getCollection('customers') as CustomerProfile[];
+      const localLogs = LocalStorageDB.getCollection('notification_logs') as NotificationLog[];
+      const storedTemplates = localStorage.getItem('db_templates');
+      if (storedTemplates) {
+        try {
+          const parsedTpl = JSON.parse(storedTemplates);
+          if (Array.isArray(parsedTpl) && parsedTpl.length > 0) {
+            setTemplates(parsedTpl);
+          }
+        } catch (_) {}
+      } else {
+        setTemplates(DEFAULT_TEMPLATES);
+      }
+
+      if (localOrders.length > 0 || localCustomers.length > 0) {
+        const localReconciled = reconcileCustomersAndOrders(localCustomers, localOrders);
+        setCustomers(localReconciled.customers);
+        setOrders(localReconciled.orders);
+        if (localLogs.length > 0) {
+          setNotificationLogs(localLogs);
+        }
+        setLoading(false);
+        hydratedLocally = true;
+      }
+    } catch (_) {}
+
+    if (!hydratedLocally) {
+      setLoading(true);
+    } else {
+      setIsSyncing(true);
+    }
+
     try {
       // 0. Sync and restore comprehensive settings and configurations on startup
       try {
         await dbService.syncAppSettingsBackup();
+        if (seq === loadSeqRef.current) {
+          setCenterName(localStorage.getItem('centerName') || localStorage.getItem('lastRegisteredCenterName') || 'TECHNO');
+          setCenterLogo(localStorage.getItem('centerLogo') || localStorage.getItem('lastRegisteredCenterLogo') || '');
+          setAppUrl(getEffectiveAppUrl());
+          setSettingsVersion((v) => v + 1);
+        }
       } catch (e) {
         console.warn("Initial app settings sync failed:", e);
       }
@@ -610,6 +735,9 @@ export default function App() {
       // 1. Bidirectional sync & Load orders, customers, and logs on startup
       const synced = await dbService.syncData();
       if (seq !== loadSeqRef.current) return;
+      if (auth?.currentUser && navigator.onLine) {
+        setLastSyncTime(new Date());
+      }
       let fetchedOrders: MaintenanceOrder[] = (synced && synced.orders) ? synced.orders : [];
       let fetchedCustomers: CustomerProfile[] = (synced && synced.customers) ? synced.customers : [];
 
@@ -789,6 +917,7 @@ export default function App() {
     } finally {
       if (seq === loadSeqRef.current) {
         setLoading(false);
+        setIsSyncing(false);
       }
     }
   };
@@ -1525,6 +1654,18 @@ export default function App() {
     sessionStorage.removeItem('appCurrentUser');
     setCurrentUser(null);
     setIsAuthenticated(false);
+    setActiveTab('dashboard');
+    setVisitedTabs(new Set<AppTab>(['dashboard']));
+    setSelectedCustomerProfile(null);
+    setDeliveryOrder(null);
+    setIsScannerOpen(false);
+    setScannedOrderId(null);
+    setDashboardSearchTerm('');
+    setContactsSearchTerm('');
+    setOrdersSearchTerm('');
+    setOrdersStatusFilter('');
+    setOpenAddOrderModal(false);
+    setPrefillCustomerForAdd(null);
     setOrders([]);
     setCustomers([]);
     setNotificationLogs([]);
@@ -1681,7 +1822,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setActiveTab('dashboard');
+                  navigateToTab('dashboard');
                   // Remove deep link if any on tab switch
                   if (window.location.search) {
                     window.history.pushState({}, '', window.location.origin);
@@ -1701,7 +1842,9 @@ export default function App() {
             {isAuthenticated && (!currentUser || !currentUser.permissions || currentUser.permissions.view_orders) && (
               <button
                 type="button"
-                onClick={() => setActiveTab('orders')}
+                onPointerEnter={() => { loadOrdersView().catch(() => {}); }}
+                onTouchStart={() => { loadOrdersView().catch(() => {}); }}
+                onClick={() => navigateToTab('orders')}
                 className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'orders'
                     ? 'bg-white text-teal-800 shadow-xs'
@@ -1716,7 +1859,9 @@ export default function App() {
             {isAuthenticated && (!currentUser || !currentUser.permissions || currentUser.permissions.view_orders) && (
               <button
                 type="button"
-                onClick={() => setActiveTab('completed')}
+                onPointerEnter={() => { loadOrdersView().catch(() => {}); }}
+                onTouchStart={() => { loadOrdersView().catch(() => {}); }}
+                onClick={() => navigateToTab('completed')}
                 className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'completed'
                     ? 'bg-white text-teal-800 shadow-xs'
@@ -1731,7 +1876,9 @@ export default function App() {
             {isAuthenticated && (!currentUser || !currentUser.permissions || currentUser.permissions.view_orders) && (
               <button
                 type="button"
-                onClick={() => setActiveTab('contacts')}
+                onPointerEnter={() => { loadContactsView().catch(() => {}); }}
+                onTouchStart={() => { loadContactsView().catch(() => {}); }}
+                onClick={() => navigateToTab('contacts')}
                 className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'contacts'
                     ? 'bg-white text-teal-800 shadow-xs'
@@ -1746,7 +1893,7 @@ export default function App() {
             {!isAuthenticated && (
               <button
                 type="button"
-                onClick={() => setActiveTab('dashboard')}
+                onClick={() => navigateToTab('dashboard')}
                 className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'dashboard'
                     ? 'bg-white text-teal-800 shadow-xs'
@@ -1762,7 +1909,9 @@ export default function App() {
               <>
               <button
                 type="button"
-                onClick={() => setActiveTab('logs')}
+                onPointerEnter={() => { loadLogsView().catch(() => {}); }}
+                onTouchStart={() => { loadLogsView().catch(() => {}); }}
+                onClick={() => navigateToTab('logs')}
                 className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'logs'
                     ? 'bg-white text-teal-800 shadow-xs'
@@ -1775,7 +1924,9 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={() => setActiveTab('notifications')}
+                onPointerEnter={() => { loadNotificationSettingsView().catch(() => {}); }}
+                onTouchStart={() => { loadNotificationSettingsView().catch(() => {}); }}
+                onClick={() => navigateToTab('notifications')}
                 className={`relative px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'notifications'
                     ? 'bg-white text-teal-800 shadow-xs'
@@ -2168,185 +2319,218 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              <div key={activeTab}>
-                {activeTab === 'dashboard' && (
-                  <DashboardView
-                    orders={orders}
-                    notificationLogs={notificationLogs}
-                    onNavigateToOrders={(tab = 'orders', status = 'all', searchTerm = '') => { 
-                      setActiveTab(tab); 
-                      setOrdersStatusFilter(status); 
-                      if (searchTerm) {
-                        setOrdersSearchTerm(searchTerm);
-                      }
-                    }}
-                    onSendWhatsAppReminder={handleSendWhatsAppReminder}
-                    overdueOrders={overdueOrders}
-                    onScanClick={() => setIsScannerOpen(true)}
-                    initialSearchTerm={activeTab === 'dashboard' ? dashboardSearchTerm : ''}
-                    onClearInitialSearch={() => setDashboardSearchTerm('')}
-                    onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
-                    canAddOrder={currentUser?.permissions ? currentUser.permissions.add_orders : true}
-                    onAddOrderClick={() => {
-                      setPrefillCustomerForAdd(null);
-                      setOrdersSearchTerm('');
-                      setOrdersStatusFilter('all');
-                      setOpenAddOrderModal(true);
-                      setActiveTab('orders');
-                    }}
-                  />
-                )}
-
-                {activeTab === 'orders' && (
-                  <OrdersView
-                    orders={orders}
-                    customers={customers}
-                    viewType="active"
-                    templates={templates}
-                    appUrl={appUrl}
-                    onSaveOrder={handleSaveOrder}
-                    onDeleteOrder={handleDeleteOrder}
-                    onClearAllOrders={handleClearAllOrders}
-                    onTriggerDelivery={handleTriggerDelivery}
-                    onLogNotification={handleLogNotification}
-                    onScanClick={() => setIsScannerOpen(true)}
-                    initialSearchTerm={activeTab === 'orders' ? ordersSearchTerm : ''}
-                    onClearInitialSearch={() => setOrdersSearchTerm('')}
-                    initialStatusFilter={ordersStatusFilter}
-                    onClearInitialStatusFilter={() => setOrdersStatusFilter('')}
-                    currentUser={currentUser}
-                    onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
-                    initialOpenAddModal={openAddOrderModal}
-                    onClearInitialOpenAddModal={() => setOpenAddOrderModal(false)}
-                    initialPrefillCustomer={prefillCustomerForAdd}
-                    onClearInitialPrefillCustomer={() => setPrefillCustomerForAdd(null)}
-                  />
-                )}
-
-                {activeTab === 'completed' && (
-                  <OrdersView
-                    orders={orders}
-                    customers={customers}
-                    viewType="completed"
-                    templates={templates}
-                    appUrl={appUrl}
-                    onSaveOrder={handleSaveOrder}
-                    onDeleteOrder={handleDeleteOrder}
-                    onClearAllOrders={handleClearAllOrders}
-                    onTriggerDelivery={handleTriggerDelivery}
-                    onLogNotification={handleLogNotification}
-                    onScanClick={() => setIsScannerOpen(true)}
-                    initialSearchTerm={activeTab === 'completed' ? ordersSearchTerm : ''}
-                    onClearInitialSearch={() => setOrdersSearchTerm('')}
-                    initialStatusFilter={ordersStatusFilter}
-                    onClearInitialStatusFilter={() => setOrdersStatusFilter('')}
-                    currentUser={currentUser}
-                    onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
-                  />
-                )}
-
-                {activeTab === 'contacts' && (
-                  <ContactsView
-                    customers={customers}
-                    orders={orders}
-                    onSaveOrder={handleSaveOrder}
-                    onDeleteOrder={handleDeleteOrder}
-                    onSaveCustomer={handleSaveCustomer}
-                    onDeleteCustomer={handleDeleteCustomer}
-                    onScanClick={() => setIsScannerOpen(true)}
-                    initialSearchTerm={activeTab === 'contacts' ? contactsSearchTerm : ''}
-                    onClearInitialSearch={() => setContactsSearchTerm('')}
-                    currentUser={currentUser}
-                    onClearNames={handleClearNames}
-                    onViewCustomer={(name, phone, customer) => openCustomerProfile(name, phone, customer)}
-                  />
-                )}
-
-                {activeTab === 'logs' && (
-                  <LogsView 
-                    notificationLogs={notificationLogs}
-                    onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
-                  />
-                )}
-
-                {activeTab === 'notifications' && (
-                  <NotificationSettingsView
-                    templates={templates}
-                    notificationLogs={notificationLogs}
-                    onSaveTemplate={handleSaveTemplate}
-                    onClearLogs={handleClearLogs}
-                    onClearNames={handleClearNames}
-                    orders={orders}
-                    onClearAllOrders={handleClearAllOrders}
-                    onSettingsSaved={() => {
-                      const isAuthLocal = localStorage.getItem('isAppAuthenticated') === 'true';
-                      const isAuthSession = sessionStorage.getItem('isAppAuthenticated') === 'true';
-                      setIsAuthenticated(isAuthLocal || isAuthSession);
-
-                      // Reload templates from localStorage to sync any auto-replacements
-                      const storedTemplates = localStorage.getItem('db_templates');
-                      if (storedTemplates) {
-                        try {
-                          const parsedTemplates = JSON.parse(storedTemplates);
-                          if (Array.isArray(parsedTemplates)) {
-                            setTemplates(parsedTemplates);
-                          }
-                        } catch (e) {
-                          console.error("Error reloading templates in onSettingsSaved:", e);
+              <div>
+                {visitedTabs.has('dashboard') && (
+                  <KeepAliveTab isActive={activeTab === 'dashboard'}>
+                    <DashboardView
+                      orders={orders}
+                      notificationLogs={notificationLogs}
+                      settingsVersion={settingsVersion}
+                      onNavigateToOrders={(tab = 'orders', status = 'all', searchTerm = '') => { 
+                        navigateToTab(tab); 
+                        setOrdersStatusFilter(status); 
+                        if (searchTerm) {
+                          setOrdersSearchTerm(searchTerm);
                         }
-                      }
+                      }}
+                      onSendWhatsAppReminder={handleSendWhatsAppReminder}
+                      overdueOrders={overdueOrders}
+                      onScanClick={() => setIsScannerOpen(true)}
+                      initialSearchTerm={activeTab === 'dashboard' ? dashboardSearchTerm : ''}
+                      onClearInitialSearch={() => setDashboardSearchTerm('')}
+                      onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
+                      canAddOrder={currentUser?.permissions ? currentUser.permissions.add_orders : true}
+                      onAddOrderClick={() => {
+                        setPrefillCustomerForAdd(null);
+                        setOrdersSearchTerm('');
+                        setOrdersStatusFilter('all');
+                        setOpenAddOrderModal(true);
+                        navigateToTab('orders');
+                      }}
+                    />
+                  </KeepAliveTab>
+                )}
 
-                      dbService.saveAppSettingsBackup(); // Trigger immediate cloud/local backup of settings
-                    }}
-                    onRefreshData={async () => {
-                      const [freshOrders, freshCustomers] = await Promise.all([
-                        dbService.getOrders(),
-                        dbService.getCustomers(),
-                      ]);
-                      await applyReconciliationAndPersist(freshCustomers, freshOrders);
-                    }}
-                    onForceSync={handleForceSync}
-                  />
+                {visitedTabs.has('orders') && (
+                  <KeepAliveTab isActive={activeTab === 'orders'}>
+                    <Suspense fallback={<TabLoadingFallback />}>
+                      <OrdersView
+                        orders={orders}
+                        customers={customers}
+                        viewType="active"
+                        templates={templates}
+                        appUrl={appUrl}
+                        settingsVersion={settingsVersion}
+                        onSaveOrder={handleSaveOrder}
+                        onDeleteOrder={handleDeleteOrder}
+                        onClearAllOrders={handleClearAllOrders}
+                        onTriggerDelivery={handleTriggerDelivery}
+                        onLogNotification={handleLogNotification}
+                        onScanClick={() => setIsScannerOpen(true)}
+                        initialSearchTerm={activeTab === 'orders' ? ordersSearchTerm : ''}
+                        onClearInitialSearch={() => setOrdersSearchTerm('')}
+                        initialStatusFilter={activeTab === 'orders' ? ordersStatusFilter : ''}
+                        onClearInitialStatusFilter={() => setOrdersStatusFilter('')}
+                        currentUser={currentUser}
+                        onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
+                        initialOpenAddModal={activeTab === 'orders' ? openAddOrderModal : false}
+                        onClearInitialOpenAddModal={() => setOpenAddOrderModal(false)}
+                        initialPrefillCustomer={activeTab === 'orders' ? prefillCustomerForAdd : null}
+                        onClearInitialPrefillCustomer={() => setPrefillCustomerForAdd(null)}
+                      />
+                    </Suspense>
+                  </KeepAliveTab>
+                )}
+
+                {visitedTabs.has('completed') && (
+                  <KeepAliveTab isActive={activeTab === 'completed'}>
+                    <Suspense fallback={<TabLoadingFallback />}>
+                      <OrdersView
+                        orders={orders}
+                        customers={customers}
+                        viewType="completed"
+                        templates={templates}
+                        appUrl={appUrl}
+                        settingsVersion={settingsVersion}
+                        onSaveOrder={handleSaveOrder}
+                        onDeleteOrder={handleDeleteOrder}
+                        onClearAllOrders={handleClearAllOrders}
+                        onTriggerDelivery={handleTriggerDelivery}
+                        onLogNotification={handleLogNotification}
+                        onScanClick={() => setIsScannerOpen(true)}
+                        initialSearchTerm={activeTab === 'completed' ? ordersSearchTerm : ''}
+                        onClearInitialSearch={() => setOrdersSearchTerm('')}
+                        initialStatusFilter={activeTab === 'completed' ? ordersStatusFilter : ''}
+                        onClearInitialStatusFilter={() => setOrdersStatusFilter('')}
+                        currentUser={currentUser}
+                        onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
+                      />
+                    </Suspense>
+                  </KeepAliveTab>
+                )}
+
+                {visitedTabs.has('contacts') && (
+                  <KeepAliveTab isActive={activeTab === 'contacts'}>
+                    <Suspense fallback={<TabLoadingFallback />}>
+                      <ContactsView
+                        customers={customers}
+                        orders={orders}
+                        settingsVersion={settingsVersion}
+                        onSaveOrder={handleSaveOrder}
+                        onDeleteOrder={handleDeleteOrder}
+                        onSaveCustomer={handleSaveCustomer}
+                        onDeleteCustomer={handleDeleteCustomer}
+                        onScanClick={() => setIsScannerOpen(true)}
+                        initialSearchTerm={activeTab === 'contacts' ? contactsSearchTerm : ''}
+                        onClearInitialSearch={() => setContactsSearchTerm('')}
+                        currentUser={currentUser}
+                        onClearNames={handleClearNames}
+                        onViewCustomer={(name, phone, customer) => openCustomerProfile(name, phone, customer)}
+                      />
+                    </Suspense>
+                  </KeepAliveTab>
+                )}
+
+                {visitedTabs.has('logs') && (
+                  <KeepAliveTab isActive={activeTab === 'logs'}>
+                    <Suspense fallback={<TabLoadingFallback />}>
+                      <LogsView 
+                        notificationLogs={notificationLogs}
+                        onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
+                      />
+                    </Suspense>
+                  </KeepAliveTab>
+                )}
+
+                {visitedTabs.has('notifications') && (
+                  <KeepAliveTab isActive={activeTab === 'notifications'}>
+                    <Suspense fallback={<TabLoadingFallback />}>
+                      <NotificationSettingsView
+                        templates={templates}
+                        notificationLogs={notificationLogs}
+                        onSaveTemplate={handleSaveTemplate}
+                        onClearLogs={handleClearLogs}
+                        onClearNames={handleClearNames}
+                        orders={orders}
+                        onClearAllOrders={handleClearAllOrders}
+                        onSettingsSaved={() => {
+                          const isAuthLocal = localStorage.getItem('isAppAuthenticated') === 'true';
+                          const isAuthSession = sessionStorage.getItem('isAppAuthenticated') === 'true';
+                          const hasUser = Boolean(localStorage.getItem('appCurrentUser') || sessionStorage.getItem('appCurrentUser'));
+                          setIsAuthenticated((isAuthLocal || isAuthSession) && hasUser);
+                          setCenterName(localStorage.getItem('centerName') || localStorage.getItem('lastRegisteredCenterName') || 'TECHNO');
+                          setCenterLogo(localStorage.getItem('centerLogo') || localStorage.getItem('lastRegisteredCenterLogo') || '');
+                          setAppUrl(getEffectiveAppUrl());
+                          setSettingsVersion((v) => v + 1);
+
+                          // Reload templates from localStorage to sync any auto-replacements
+                          const storedTemplates = localStorage.getItem('db_templates');
+                          if (storedTemplates) {
+                            try {
+                              const parsedTemplates = JSON.parse(storedTemplates);
+                              if (Array.isArray(parsedTemplates)) {
+                                setTemplates(parsedTemplates);
+                              }
+                            } catch (e) {
+                              console.error("Error reloading templates in onSettingsSaved:", e);
+                            }
+                          }
+
+                          dbService.saveAppSettingsBackup(); // Trigger immediate cloud/local backup of settings
+                        }}
+                        onRefreshData={async () => {
+                          const [freshOrders, freshCustomers] = await Promise.all([
+                            dbService.getOrders(),
+                            dbService.getCustomers(),
+                          ]);
+                          await applyReconciliationAndPersist(freshCustomers, freshOrders);
+                        }}
+                        onForceSync={handleForceSync}
+                      />
+                    </Suspense>
+                  </KeepAliveTab>
                 )}
               </div>
             )
         )}
 
       {isScannerOpen && (
-        <ScannerModal
-          onClose={() => setIsScannerOpen(false)}
-          customers={customers}
-          orders={orders}
-          onScan={(result) => {
-            setIsScannerOpen(false);
-            const foundOrder = resolveScannedOrderFromRecords(result, orders, customers);
-            const orderId = foundOrder?.id || resolveScannedOrderId(result, orders, customers);
-            if (!orderId) return;
+        <Suspense fallback={null}>
+          <ScannerModal
+            onClose={() => setIsScannerOpen(false)}
+            customers={customers}
+            orders={orders}
+            onScan={(result) => {
+              setIsScannerOpen(false);
+              const foundOrder = resolveScannedOrderFromRecords(result, orders, customers);
+              const orderId = foundOrder?.id || resolveScannedOrderId(result, orders, customers);
+              if (!orderId) return;
 
-            setScannedOrderId(orderId);
+              setScannedOrderId(orderId);
 
-            if (activeTab === 'dashboard') {
-              setDashboardSearchTerm(orderId);
-              return;
-            }
+              if (activeTab === 'dashboard') {
+                setDashboardSearchTerm(orderId);
+                return;
+              }
 
-            if (activeTab === 'contacts') {
-              setContactsSearchTerm(orderId);
-              return;
-            }
+              if (activeTab === 'contacts') {
+                setContactsSearchTerm(orderId);
+                return;
+              }
 
-            // Strictly fill ONLY the orderId in the active orders/completed search field
-            setOrdersSearchTerm(orderId);
-            if (foundOrder) {
-              const isCompleted =
-                foundOrder.status === DeviceStatus.DELIVERED ||
-                foundOrder.status === DeviceStatus.UNREPAIRABLE;
-              setActiveTab(isCompleted ? 'completed' : 'orders');
-            } else if (activeTab !== 'orders' && activeTab !== 'completed') {
-              setActiveTab('orders');
-            }
-          }}
-        />
+              // Strictly fill ONLY the orderId in the active orders/completed search field
+              setOrdersSearchTerm(orderId);
+              if (foundOrder) {
+                const isCompleted =
+                  foundOrder.status === DeviceStatus.DELIVERED ||
+                  foundOrder.status === DeviceStatus.UNREPAIRABLE;
+                navigateToTab(isCompleted ? 'completed' : 'orders');
+              } else if (activeTab !== 'orders' && activeTab !== 'completed') {
+                navigateToTab('orders');
+              }
+            }}
+          />
+        </Suspense>
       )}
       </main>
 
@@ -2363,46 +2547,50 @@ export default function App() {
 
       {/* Confirm Delivery Modal */}
       {deliveryOrder && (
-        <DeliverDeviceModal
-          order={deliveryOrder}
-          templates={templates}
-          appUrl={appUrl}
-          onConfirm={handleConfirmDelivery}
-          onClose={() => setDeliveryOrder(null)}
-        />
+        <Suspense fallback={null}>
+          <DeliverDeviceModal
+            order={deliveryOrder}
+            templates={templates}
+            appUrl={appUrl}
+            onConfirm={handleConfirmDelivery}
+            onClose={() => setDeliveryOrder(null)}
+          />
+        </Suspense>
       )}
 
       {/* Customer Full Profile, History & Reports Modal */}
       {selectedCustomerProfile && (
-        <CustomerProfileModal
-          customer={selectedCustomerProfile.customer}
-          customers={customers}
-          customerName={selectedCustomerProfile.name}
-          customerPhone={selectedCustomerProfile.phone}
-          orders={orders}
-          notificationLogs={notificationLogs}
-          templates={templates}
-          appUrl={appUrl}
-          currentUser={currentUser}
-          onSaveOrder={handleSaveOrder}
-          onUpdateCustomerBarcode={handleUpdateCustomerBarcode}
-          onTriggerDelivery={(order) => setDeliveryOrder(order)}
-          onLogNotification={handleLogNotification}
-          onClose={() => setSelectedCustomerProfile(null)}
-          onNavigateToOrder={(orderId) => {
-            setSelectedCustomerProfile(null);
-            setOrdersSearchTerm(orderId);
-            setActiveTab('orders');
-          }}
-          onOpenNewOrderForCustomer={(name, phone) => {
-            setSelectedCustomerProfile(null);
-            setPrefillCustomerForAdd({ name, phone: phone || '' });
-            setOrdersSearchTerm('');
-            setOrdersStatusFilter('all');
-            setOpenAddOrderModal(true);
-            setActiveTab('orders');
-          }}
-        />
+        <Suspense fallback={null}>
+          <CustomerProfileModal
+            customer={selectedCustomerProfile.customer}
+            customers={customers}
+            customerName={selectedCustomerProfile.name}
+            customerPhone={selectedCustomerProfile.phone}
+            orders={orders}
+            notificationLogs={notificationLogs}
+            templates={templates}
+            appUrl={appUrl}
+            currentUser={currentUser}
+            onSaveOrder={handleSaveOrder}
+            onUpdateCustomerBarcode={handleUpdateCustomerBarcode}
+            onTriggerDelivery={(order) => setDeliveryOrder(order)}
+            onLogNotification={handleLogNotification}
+            onClose={() => setSelectedCustomerProfile(null)}
+            onNavigateToOrder={(orderId) => {
+              setSelectedCustomerProfile(null);
+              setOrdersSearchTerm(orderId);
+              navigateToTab('orders');
+            }}
+            onOpenNewOrderForCustomer={(name, phone) => {
+              setSelectedCustomerProfile(null);
+              setPrefillCustomerForAdd({ name, phone: phone || '' });
+              setOrdersSearchTerm('');
+              setOrdersStatusFilter('all');
+              setOpenAddOrderModal(true);
+              navigateToTab('orders');
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Delete Previous Account Modal */}

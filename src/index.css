@@ -1,5 +1,10 @@
 @import "tailwindcss";
 
+.perf-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 220px;
+}
+
 @media print {
   .barcode-svg {
     shape-rendering: crispEdges !important;

@@ -8,7 +8,7 @@ interface LogsViewProps {
   onViewCustomer?: (name: string, phone?: string) => void;
 }
 
-export const LogsView: React.FC<LogsViewProps> = ({ notificationLogs, onViewCustomer }) => {
+export const LogsView: React.FC<LogsViewProps> = React.memo(({ notificationLogs, onViewCustomer }) => {
   const [logSearchName, setLogSearchName] = useState('');
   const [logSearchType, setLogSearchType] = useState<'all' | 'whatsapp' | 'sms'>('all');
   const [logSearchStartDate, setLogSearchStartDate] = useState('');
@@ -63,7 +63,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ notificationLogs, onViewCust
   const hasActiveFilters = logSearchName || logSearchType !== 'all' || logSearchStartDate || logSearchEndDate;
 
   return (
-    <div className="space-y-6 animate-in fade-in duration-300">
+    <div className="space-y-6">
       <div className="bg-gradient-to-r from-indigo-700 to-indigo-900 rounded-3xl p-6 md:p-8 text-white relative overflow-hidden">
         <div className="absolute top-0 left-0 w-64 h-64 bg-indigo-600/30 rounded-full blur-3xl -translate-x-1/2 -translate-y-1/2" />
         <div className="relative z-10 flex flex-col md:flex-row justify-between items-start md:items-center gap-6">
@@ -321,5 +321,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ notificationLogs, onViewCust
       )}
     </div>
   );
-};
+});
+
+export default LogsView;
 

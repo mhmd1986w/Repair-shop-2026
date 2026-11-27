@@ -35,9 +35,10 @@ interface DashboardViewProps {
   onViewCustomer?: (name: string, phone?: string) => void;
   onAddOrderClick?: () => void;
   canAddOrder?: boolean;
+  settingsVersion?: number;
 }
 
-export const DashboardView: React.FC<DashboardViewProps> = ({
+export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   orders: rawOrders,
   notificationLogs,
   onNavigateToOrders,
@@ -48,7 +49,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onClearInitialSearch,
   onViewCustomer,
   onAddOrderClick,
-  canAddOrder = true
+  canAddOrder = true,
+  settingsVersion: _settingsVersion,
 }) => {
   const currencyName = localStorage.getItem('currencyName') || 'دينار';
   const centerName = localStorage.getItem('centerName') || 'TECHNO';
@@ -712,6 +714,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
             </div>
   );
-};
+});
 
 export default DashboardView;
