@@ -9,6 +9,7 @@ import {
   formatNotification,
   sanitizeCustomVariables,
 } from '../lib/notifications';
+import { showAppToast } from '../utils/appFeedback';
 import {
   CheckCircle2,
   User,
@@ -208,13 +209,19 @@ export const DeliverDeviceModal: React.FC<DeliverDeviceModalProps> = ({
     newVarLabel,
     newVarValue,
     channel,
+    templates,
+    appUrl,
+    currencyName,
+    order,
   ]);
 
   useEffect(() => {
     return () => {
       if (recognitionRef.current) {
+        const active = recognitionRef.current;
+        recognitionRef.current = null;
         try {
-          recognitionRef.current.stop();
+          active.stop();
         } catch (_) {}
       }
     };
@@ -224,16 +231,19 @@ export const DeliverDeviceModal: React.FC<DeliverDeviceModalProps> = ({
     const SpeechRecognition =
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      alert(
-        'عذراً، متصفحك أو جهازك الحالي لا يدعم ميزة التعرف على الصوت. يرجى استخدام متصفح يدعم هذه الخدمة مثل Google Chrome أو Safari.'
+      showAppToast(
+        'عذراً، متصفحك أو جهازك الحالي لا يدعم ميزة التعرف على الصوت. يرجى استخدام متصفح يدعم هذه الخدمة مثل Google Chrome أو Safari.',
+        'info'
       );
       return;
     }
 
     if (isListening) {
       if (recognitionRef.current) {
+        const active = recognitionRef.current;
+        recognitionRef.current = null;
         try {
-          recognitionRef.current.stop();
+          active.stop();
         } catch (e) {}
       }
       setIsListening(false);
@@ -246,8 +256,12 @@ export const DeliverDeviceModal: React.FC<DeliverDeviceModalProps> = ({
       recognition.interimResults = false;
       recognition.maxAlternatives = 1;
 
-      recognition.onstart = () => setIsListening(true);
+      recognition.onstart = () => {
+        if (recognitionRef.current !== recognition) return;
+        setIsListening(true);
+      };
       recognition.onresult = (event: any) => {
+        if (recognitionRef.current !== recognition) return;
         const transcript = event.results[0][0].transcript;
         if (transcript) {
           let cleanedText = transcript.trim();
@@ -255,12 +269,21 @@ export const DeliverDeviceModal: React.FC<DeliverDeviceModalProps> = ({
           setNotes((prev) => (prev ? `${prev} ${cleanedText}` : cleanedText));
         }
       };
-      recognition.onerror = () => setIsListening(false);
-      recognition.onend = () => setIsListening(false);
+      recognition.onerror = () => {
+        if (recognitionRef.current !== recognition) return;
+        recognitionRef.current = null;
+        setIsListening(false);
+      };
+      recognition.onend = () => {
+        if (recognitionRef.current !== recognition) return;
+        recognitionRef.current = null;
+        setIsListening(false);
+      };
 
       recognitionRef.current = recognition;
       recognition.start();
     } catch (err) {
+      recognitionRef.current = null;
       setIsListening(false);
     }
   };

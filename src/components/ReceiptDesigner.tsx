@@ -17,6 +17,7 @@ import { buildTrackingUrl } from '../utils/appDomain';
 import { generateBarcodeId, formatCountryDateTime24h } from '../utils/barcode';
 import { buildOrderCustomerQrPayload } from '../utils/customerBarcode';
 import { DeviceStatus, MaintenanceOrder } from '../types';
+import { requestAppConfirm } from '../utils/appFeedback';
 import {
   GripVertical,
   Plus,
@@ -292,8 +293,13 @@ export const ReceiptDesigner: React.FC<ReceiptDesignerProps> = ({ onLayoutChange
     });
   };
 
-  const handleResetDefaults = () => {
-    if (window.confirm('هل ترغب في إعادة ضبط ترتيب وأحجام عناصر إيصال الاستلام إلى الوضع الافتراضي القياسي؟')) {
+  const handleResetDefaults = async () => {
+    const confirmed = await requestAppConfirm({
+      title: 'إعادة ضبط تصميم الإيصال',
+      message: 'هل ترغب في إعادة ضبط ترتيب وأحجام عناصر إيصال الاستلام إلى الوضع الافتراضي القياسي؟',
+      confirmText: 'إعادة الضبط',
+    });
+    if (confirmed) {
       const def = getDefaultReceiptLayout();
       updateLayout(def);
       setShowSavedToast(true);

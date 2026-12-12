@@ -12,6 +12,7 @@ import {
   getStatusArabicLabel,
   sanitizeCustomVariables,
 } from '../lib/notifications';
+import { showAppToast } from '../utils/appFeedback';
 import {
   MessageSquare,
   Send,
@@ -83,6 +84,12 @@ export const PreNotificationModal: React.FC<PreNotificationModalProps> = ({
     order.technician || localStorage.getItem('engineerName') || 'م. محمد وليد'
   );
   const [expectedDeliveryDate, setExpectedDeliveryDate] = useState(order.expectedDeliveryDate || '');
+  const [recipientName, setRecipientName] = useState(
+    order.deliveryInfo?.recipientName || order.customerName || ''
+  );
+  const [relationToCustomer, setRelationToCustomer] = useState(
+    order.deliveryInfo?.relationToCustomer || 'العميل نفسه'
+  );
 
   // Financial breakdown: base/estimated, extra cost + reason, advance payment, actual/total
   const initialEstimated = Number(order.estimatedCost ?? 0);
@@ -159,8 +166,11 @@ export const PreNotificationModal: React.FC<PreNotificationModalProps> = ({
     }
   }, [selectedStatus, numericEstimated, numericExtra, isActualCostManual]);
 
-  // Update matching template when status changes
+  // Update matching template only when status actually changes (preserving initial targetTemplateId)
+  const prevStatusRef = useRef<DeviceStatus>(selectedStatus);
   useEffect(() => {
+    if (prevStatusRef.current === selectedStatus) return;
+    prevStatusRef.current = selectedStatus;
     const match = templates.find((t) => t.statusTrigger === selectedStatus);
     if (match) {
       setSelectedTemplateId(match.id);
@@ -282,13 +292,19 @@ export const PreNotificationModal: React.FC<PreNotificationModalProps> = ({
     technician,
     expectedDeliveryDate,
     channel,
+    templates,
+    appUrl,
+    currencyName,
+    order,
   ]);
 
   useEffect(() => {
     return () => {
       if (recognitionRef.current) {
+        const active = recognitionRef.current;
+        recognitionRef.current = null;
         try {
-          recognitionRef.current.stop();
+          active.stop();
         } catch (e) {}
       }
     };
@@ -300,14 +316,16 @@ export const PreNotificationModal: React.FC<PreNotificationModalProps> = ({
     const SpeechRecognition =
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      alert('عذراً، متصفحك أو جهازك لا يدعم التعرف على الصوت. يُرجى استخدام متصفح حديث مثل Chrome.');
+      showAppToast('عذراً، متصفحك أو جهازك لا يدعم التعرف على الصوت. يُرجى استخدام متصفح حديث مثل Chrome.', 'info');
       return;
     }
 
     if (listeningField === field) {
       if (recognitionRef.current) {
+        const active = recognitionRef.current;
+        recognitionRef.current = null;
         try {
-          recognitionRef.current.stop();
+          active.stop();
         } catch (e) {}
       }
       setListeningField(null);
@@ -315,8 +333,10 @@ export const PreNotificationModal: React.FC<PreNotificationModalProps> = ({
     }
 
     if (recognitionRef.current) {
+      const prev = recognitionRef.current;
+      recognitionRef.current = null;
       try {
-        recognitionRef.current.stop();
+        prev.stop();
       } catch (e) {}
     }
 
@@ -326,8 +346,12 @@ export const PreNotificationModal: React.FC<PreNotificationModalProps> = ({
       recognition.interimResults = false;
       recognition.maxAlternatives = 1;
 
-      recognition.onstart = () => setListeningField(field);
+      recognition.onstart = () => {
+        if (recognitionRef.current !== recognition) return;
+        setListeningField(field);
+      };
       recognition.onresult = (event: any) => {
+        if (recognitionRef.current !== recognition) return;
         const transcript = event.results[0][0].transcript;
         if (transcript) {
           let text = transcript.trim();
@@ -337,12 +361,21 @@ export const PreNotificationModal: React.FC<PreNotificationModalProps> = ({
           else if (field === 'note') setStatusNote((prev) => (prev ? `${prev} ${text}` : text));
         }
       };
-      recognition.onerror = () => setListeningField(null);
-      recognition.onend = () => setListeningField(null);
+      recognition.onerror = () => {
+        if (recognitionRef.current !== recognition) return;
+        recognitionRef.current = null;
+        setListeningField(null);
+      };
+      recognition.onend = () => {
+        if (recognitionRef.current !== recognition) return;
+        recognitionRef.current = null;
+        setListeningField(null);
+      };
 
       recognitionRef.current = recognition;
       recognition.start();
     } catch (e) {
+      recognitionRef.current = null;
       setListeningField(null);
     }
   };
@@ -418,6 +451,16 @@ export const PreNotificationModal: React.FC<PreNotificationModalProps> = ({
       technician: draftOrder.technician,
       expectedDeliveryDate: draftOrder.expectedDeliveryDate,
       currency: effectiveCurrency,
+      ...(selectedStatus === DeviceStatus.DELIVERED
+        ? {
+            deliveryInfo: {
+              recipientName: recipientName.trim() || order.customerName || 'العميل نفسه',
+              relationToCustomer: relationToCustomer.trim() || 'العميل نفسه',
+              deliveryDate: order.deliveryInfo?.deliveryDate || Date.now(),
+              notes: statusNote.trim(),
+            },
+          }
+        : {}),
       updatedAt: Date.now(),
     };
 
@@ -560,6 +603,35 @@ export const PreNotificationModal: React.FC<PreNotificationModalProps> = ({
                 );
               })}
             </div>
+
+            {selectedStatus === DeviceStatus.DELIVERED && (
+              <div className="mt-3 p-3 rounded-xl bg-emerald-50 border border-emerald-200 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <label className="text-emerald-900 font-sans font-bold text-xs">
+                    اسم المستلم الفعلي عند التسليم:
+                  </label>
+                  <input
+                    type="text"
+                    value={recipientName}
+                    onChange={(e) => setRecipientName(e.target.value)}
+                    placeholder={order.customerName || 'اسم المستلم'}
+                    className="w-full bg-white border border-emerald-200 rounded-xl py-2 px-3 text-xs font-sans text-gray-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-emerald-900 font-sans font-bold text-xs">
+                    صلة المستلم بصاحب الجهاز:
+                  </label>
+                  <input
+                    type="text"
+                    value={relationToCustomer}
+                    onChange={(e) => setRelationToCustomer(e.target.value)}
+                    placeholder="العميل نفسه"
+                    className="w-full bg-white border border-emerald-200 rounded-xl py-2 px-3 text-xs font-sans text-gray-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Section 2: Diagnosis, Waiting for Parts & Notes */}

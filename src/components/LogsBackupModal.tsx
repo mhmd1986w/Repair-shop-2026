@@ -24,6 +24,63 @@ interface LogsBackupModalProps {
   onSuccess: () => void | Promise<void>;
 }
 
+const LogList = ({
+  logs,
+  onToggle,
+  onToggleAll,
+}: {
+  logs: any[];
+  onToggle: (id: string) => void;
+  onToggleAll: (sel: boolean) => void;
+}) => (
+  <div className="space-y-2">
+    <div className="flex justify-between items-center px-1 text-xs">
+      <span className="text-gray-500 font-medium">عدد السجلات: {logs.length}</span>
+      <div className="flex gap-2">
+        <button
+          onClick={() => onToggleAll(true)}
+          className="text-teal-600 font-bold hover:underline"
+        >
+          تحديد الكل
+        </button>
+        <span className="text-gray-300">|</span>
+        <button
+          onClick={() => onToggleAll(false)}
+          className="text-gray-500 font-bold hover:underline"
+        >
+          إلغاء الكل
+        </button>
+      </div>
+    </div>
+
+    <div className="border border-gray-100 rounded-2xl max-h-[40vh] overflow-y-auto divide-y divide-gray-50 custom-scrollbar p-1">
+      {logs.map((log) => (
+        <div
+          key={log.id}
+          onClick={() => onToggle(log.id)}
+          className="flex items-center justify-between p-2.5 hover:bg-gray-50 rounded-xl cursor-pointer transition-colors"
+        >
+          <div className="flex flex-col text-right">
+            <span className="font-bold text-gray-800 text-xs">
+              {log.customerName} - {log.triggerEvent}
+            </span>
+            <span className="text-[10px] text-gray-400 font-mono">
+              {log.customerPhone} | {log.type}
+            </span>
+          </div>
+          <div
+            className={`w-5 h-5 rounded flex items-center justify-center transition-colors ${
+              log.selected ? 'bg-teal-500 text-white' : 'bg-gray-200 text-transparent'
+            }`}
+          >
+            <Check className="w-3.5 h-3.5 stroke-[3]" />
+          </div>
+        </div>
+      ))}
+    </div>
+  </div>
+);
+
 export const LogsBackupModal: React.FC<LogsBackupModalProps> = ({ onClose, onSuccess }) => {
   const [mode, setMode] = useState<'select' | 'export' | 'import' | 'import_preview'>('select');
   const [exportFormat, setExportFormat] = useState<'excel' | 'json'>('excel');
@@ -294,63 +351,6 @@ export const LogsBackupModal: React.FC<LogsBackupModalProps> = ({ onClose, onSuc
     if (mode === 'import_preview') return 'معاينة وتأكيد الاستيراد';
     return '';
   };
-
-  const LogList = ({
-    logs,
-    onToggle,
-    onToggleAll,
-  }: {
-    logs: any[];
-    onToggle: (id: string) => void;
-    onToggleAll: (sel: boolean) => void;
-  }) => (
-    <div className="space-y-2">
-      <div className="flex justify-between items-center px-1 text-xs">
-        <span className="text-gray-500 font-medium">عدد السجلات: {logs.length}</span>
-        <div className="flex gap-2">
-          <button
-            onClick={() => onToggleAll(true)}
-            className="text-teal-600 font-bold hover:underline"
-          >
-            تحديد الكل
-          </button>
-          <span className="text-gray-300">|</span>
-          <button
-            onClick={() => onToggleAll(false)}
-            className="text-gray-500 font-bold hover:underline"
-          >
-            إلغاء الكل
-          </button>
-        </div>
-      </div>
-
-      <div className="border border-gray-100 rounded-2xl max-h-[40vh] overflow-y-auto divide-y divide-gray-50 custom-scrollbar p-1">
-        {logs.map((log) => (
-          <div
-            key={log.id}
-            onClick={() => onToggle(log.id)}
-            className="flex items-center justify-between p-2.5 hover:bg-gray-50 rounded-xl cursor-pointer transition-colors"
-          >
-            <div className="flex flex-col text-right">
-              <span className="font-bold text-gray-800 text-xs">
-                {log.customerName} - {log.triggerEvent}
-              </span>
-              <span className="text-[10px] text-gray-400 font-mono">
-                {log.customerPhone} | {log.type}
-              </span>
-            </div>
-            <div
-              className={`w-5 h-5 rounded flex items-center justify-center transition-colors ${
-                log.selected ? 'bg-teal-500 text-white' : 'bg-gray-200 text-transparent'
-              }`}
-            >
-              <Check className="w-3.5 h-3.5 stroke-[3]" />
-            </div>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
 
   return (
     <div

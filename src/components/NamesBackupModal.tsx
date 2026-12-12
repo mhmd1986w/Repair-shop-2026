@@ -41,6 +41,61 @@ interface ContactEntry {
   selected: boolean;
 }
 
+const ContactList = ({
+  contacts,
+  onToggle,
+  onToggleAll,
+  isImport = false,
+}: {
+  contacts: any[];
+  onToggle: (key: any) => void;
+  onToggleAll: (sel: boolean) => void;
+  isImport?: boolean;
+}) => (
+  <div className="space-y-2">
+    <div className="flex justify-between items-center px-1 text-xs">
+      <span className="text-gray-500 font-medium">عدد الأسماء: {contacts.length}</span>
+      <div className="flex gap-2">
+        <button
+          onClick={() => onToggleAll(true)}
+          className="text-teal-600 font-bold hover:underline"
+        >
+          تحديد الكل
+        </button>
+        <span className="text-gray-300">|</span>
+        <button
+          onClick={() => onToggleAll(false)}
+          className="text-gray-500 font-bold hover:underline"
+        >
+          إلغاء الكل
+        </button>
+      </div>
+    </div>
+
+    <div className="border border-gray-100 rounded-2xl max-h-[40vh] overflow-y-auto divide-y divide-gray-50 custom-scrollbar p-1">
+      {contacts.map((contact, idx) => (
+        <div
+          key={`${isImport ? 'imp' : 'exp'}-${idx}-${contact.phone}`}
+          onClick={() => onToggle(idx)}
+          className="flex items-center justify-between p-2.5 hover:bg-gray-50 rounded-xl cursor-pointer transition-colors"
+        >
+          <div className="flex flex-col text-right">
+            <span className="font-bold text-gray-800 text-xs">{contact.name}</span>
+            <span className="text-[10px] text-gray-400 font-mono">{contact.phone || 'بدون رقم'}</span>
+          </div>
+          <div
+            className={`w-5 h-5 rounded flex items-center justify-center transition-colors ${
+              contact.selected ? 'bg-teal-500 text-white' : 'bg-gray-200 text-transparent'
+            }`}
+          >
+            <Check className="w-3.5 h-3.5 stroke-[3]" />
+          </div>
+        </div>
+      ))}
+    </div>
+  </div>
+);
+
 function mergeContactsList(customers: any[], orders: any[]): ContactEntry[] {
   const list: ContactEntry[] = [];
 
@@ -487,61 +542,6 @@ export const NamesBackupModal: React.FC<NamesBackupModalProps> = ({ onClose, onS
     if (mode === 'import_preview') return 'معاينة وتأكيد الاستيراد';
     return '';
   };
-
-  const ContactList = ({
-    contacts,
-    onToggle,
-    onToggleAll,
-    isImport = false,
-  }: {
-    contacts: any[];
-    onToggle: (key: any) => void;
-    onToggleAll: (sel: boolean) => void;
-    isImport?: boolean;
-  }) => (
-    <div className="space-y-2">
-      <div className="flex justify-between items-center px-1 text-xs">
-        <span className="text-gray-500 font-medium">عدد الأسماء: {contacts.length}</span>
-        <div className="flex gap-2">
-          <button
-            onClick={() => onToggleAll(true)}
-            className="text-teal-600 font-bold hover:underline"
-          >
-            تحديد الكل
-          </button>
-          <span className="text-gray-300">|</span>
-          <button
-            onClick={() => onToggleAll(false)}
-            className="text-gray-500 font-bold hover:underline"
-          >
-            إلغاء الكل
-          </button>
-        </div>
-      </div>
-
-      <div className="border border-gray-100 rounded-2xl max-h-[40vh] overflow-y-auto divide-y divide-gray-50 custom-scrollbar p-1">
-        {contacts.map((contact, idx) => (
-          <div
-            key={`${isImport ? 'imp' : 'exp'}-${idx}-${contact.phone}`}
-            onClick={() => onToggle(idx)}
-            className="flex items-center justify-between p-2.5 hover:bg-gray-50 rounded-xl cursor-pointer transition-colors"
-          >
-            <div className="flex flex-col text-right">
-              <span className="font-bold text-gray-800 text-xs">{contact.name}</span>
-              <span className="text-[10px] text-gray-400 font-mono">{contact.phone || 'بدون رقم'}</span>
-            </div>
-            <div
-              className={`w-5 h-5 rounded flex items-center justify-center transition-colors ${
-                contact.selected ? 'bg-teal-500 text-white' : 'bg-gray-200 text-transparent'
-              }`}
-            >
-              <Check className="w-3.5 h-3.5 stroke-[3]" />
-            </div>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
 
   return (
     <div

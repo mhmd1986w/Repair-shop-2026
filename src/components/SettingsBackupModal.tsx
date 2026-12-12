@@ -24,6 +24,8 @@ const PROTECTED_SESSION_KEYS = new Set([
   'app_registered_accounts',
   'lastLoginEmail',
   'techno_device_uid',
+  'appLoginUsername',
+  'appLoginPassword',
 ]);
 
 interface SettingsBackupModalProps {

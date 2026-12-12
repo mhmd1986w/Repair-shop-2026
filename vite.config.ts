@@ -19,7 +19,6 @@ export default defineConfig(() => {
         'react-dom/client',
         'react/jsx-runtime',
         'react/jsx-dev-runtime',
-        'motion/react',
         'lucide-react',
         'firebase/app',
         'firebase/auth',
@@ -68,7 +67,23 @@ export default defineConfig(() => {
       // Do not modifyâfile watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      watch:
+        process.env.DISABLE_HMR === 'true'
+          ? null
+          : {
+              ignored: [
+                '**/dist/**',
+                '**/public/assets/aistudio/**',
+                '**/*.cjs',
+                '**/wipe_firestore.ts',
+                '**/clear_all.ts',
+              ],
+            },
+    },
+    preview: {
+      port: 3000,
+      host: '0.0.0.0',
+      allowedHosts: true as const,
     },
   };
 });

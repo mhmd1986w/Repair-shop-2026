@@ -25,6 +25,63 @@ interface OrdersBackupModalProps {
   onSuccess: () => void | Promise<void>;
 }
 
+const OrderList = ({
+  orders,
+  onToggle,
+  onToggleAll,
+}: {
+  orders: any[];
+  onToggle: (id: string) => void;
+  onToggleAll: (sel: boolean) => void;
+}) => (
+  <div className="space-y-2">
+    <div className="flex justify-between items-center px-1 text-xs">
+      <span className="text-gray-500 font-medium">عدد السجلات: {orders.length}</span>
+      <div className="flex gap-2">
+        <button
+          onClick={() => onToggleAll(true)}
+          className="text-teal-600 font-bold hover:underline"
+        >
+          تحديد الكل
+        </button>
+        <span className="text-gray-300">|</span>
+        <button
+          onClick={() => onToggleAll(false)}
+          className="text-gray-500 font-bold hover:underline"
+        >
+          إلغاء الكل
+        </button>
+      </div>
+    </div>
+
+    <div className="border border-gray-100 rounded-2xl max-h-[40vh] overflow-y-auto divide-y divide-gray-50 custom-scrollbar p-1">
+      {orders.map((order) => (
+        <div
+          key={order.id}
+          onClick={() => onToggle(order.id)}
+          className="flex items-center justify-between p-2.5 hover:bg-gray-50 rounded-xl cursor-pointer transition-colors"
+        >
+          <div className="flex flex-col text-right">
+            <span className="font-bold text-gray-800 text-xs">
+              {order.customerName} - {order.brandModel}
+            </span>
+            <span className="text-[10px] text-gray-400 font-mono">
+              {order.id} | {order.customerPhone}
+            </span>
+          </div>
+          <div
+            className={`w-5 h-5 rounded flex items-center justify-center transition-colors ${
+              order.selected ? 'bg-teal-500 text-white' : 'bg-gray-200 text-transparent'
+            }`}
+          >
+            <Check className="w-3.5 h-3.5 stroke-[3]" />
+          </div>
+        </div>
+      ))}
+    </div>
+  </div>
+);
+
 export const OrdersBackupModal: React.FC<OrdersBackupModalProps> = ({ onClose, onSuccess }) => {
   const [mode, setMode] = useState<'select' | 'export' | 'import' | 'import_preview'>('select');
   const [exportFormat, setExportFormat] = useState<'excel' | 'json'>('excel');
@@ -207,34 +264,36 @@ export const OrdersBackupModal: React.FC<OrdersBackupModalProps> = ({ onClose, o
 
         const baseTs = Date.now();
         const mappedOrders = importedData
+          .filter((row: any) => row && typeof row === 'object' && String(row['رقم الطلب'] || '').trim() !== 'لا توجد طلبات')
           .map((row: any, idx: number) => ({
-            id: row['رقم الطلب'] || row.id || `IMP-${baseTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-            customerName: repairGarbledContactName(row['اسم العميل'] || row.customerName || '') || (row['اسم العميل'] || row.customerName || ''),
+            id: String(row['رقم الطلب'] || row.id || `IMP-${baseTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`).trim(),
+            customerName: String(repairGarbledContactName(row['اسم العميل'] || row.customerName || '') || (row['اسم العميل'] || row.customerName || '')).trim(),
             customerPhone: String(row['رقم الهاتف'] || row.customerPhone || '').trim(),
-            deviceType: row['نوع الجهاز'] || row.deviceType || 'أخرى',
-            brandModel: row['الماركة والموديل'] || row.brandModel || '',
-            serialNumber: row['الرقم التسلسلي'] || row.serialNumber || '',
-            faultDescription: row['وصف العطل'] || row.faultDescription || '',
+            deviceType: String(row['نوع الجهاز'] || row.deviceType || 'أخرى'),
+            brandModel: String(row['الماركة والموديل'] || row.brandModel || ''),
+            serialNumber: String(row['الرقم التسلسلي'] || row.serialNumber || ''),
+            faultDescription: String(row['وصف العطل'] || row.faultDescription || ''),
             estimatedCost: Number(row['التكلفة المتوقعة'] ?? row.estimatedCost) || 0,
             extraCost: Number(row['الكلف الإضافية'] ?? row.extraCost) || 0,
-            extraCostReason: row['سبب الكلفة الإضافية'] || row.extraCostReason || '',
+            extraCostReason: String(row['سبب الكلفة الإضافية'] || row.extraCostReason || ''),
             advancePayment: Number(row['الدفعة المقدمة'] ?? row.advancePayment) || 0,
             ...(row['التكلفة الفعلية'] !== '' && row['التكلفة الفعلية'] !== undefined
               ? { actualCost: Number(row['التكلفة الفعلية']) || 0 }
               : row.actualCost !== undefined
               ? { actualCost: Number(row.actualCost) || 0 }
               : {}),
-            status: row['الحالة'] || row.status || 'received',
-            expectedDeliveryDate:
-              row['تاريخ التسليم المتوقع'] || row.expectedDeliveryDate || '',
-            technician: row['اسم الفني'] || row.technician || '',
-            notes: row['ملاحظات'] || row.notes || '',
-            createdAt: row.createdAt || baseTs + idx,
-            updatedAt: row.updatedAt || baseTs + idx,
-            statusHistory: row.statusHistory || [],
+            status: String(row['الحالة'] || row.status || 'received'),
+            expectedDeliveryDate: String(
+              row['تاريخ التسليم المتوقع'] || row.expectedDeliveryDate || ''
+            ),
+            technician: String(row['اسم الفني'] || row.technician || ''),
+            notes: String(row['ملاحظات'] || row.notes || ''),
+            createdAt: Number(row.createdAt) || baseTs + idx,
+            updatedAt: Number(row.updatedAt) || baseTs + idx,
+            statusHistory: Array.isArray(row.statusHistory) ? row.statusHistory : [],
             selected: true,
           }))
-          .filter((o) => o.customerName || o.customerPhone);
+          .filter((o) => o.id && (o.customerName || o.customerPhone));
 
         if (mappedOrders.length === 0) {
           setImportNotice({
@@ -312,63 +371,6 @@ export const OrdersBackupModal: React.FC<OrdersBackupModalProps> = ({ onClose, o
     if (mode === 'import_preview') return 'معاينة وتأكيد الاستيراد';
     return '';
   };
-
-  const OrderList = ({
-    orders,
-    onToggle,
-    onToggleAll,
-  }: {
-    orders: any[];
-    onToggle: (id: string) => void;
-    onToggleAll: (sel: boolean) => void;
-  }) => (
-    <div className="space-y-2">
-      <div className="flex justify-between items-center px-1 text-xs">
-        <span className="text-gray-500 font-medium">عدد السجلات: {orders.length}</span>
-        <div className="flex gap-2">
-          <button
-            onClick={() => onToggleAll(true)}
-            className="text-teal-600 font-bold hover:underline"
-          >
-            تحديد الكل
-          </button>
-          <span className="text-gray-300">|</span>
-          <button
-            onClick={() => onToggleAll(false)}
-            className="text-gray-500 font-bold hover:underline"
-          >
-            إلغاء الكل
-          </button>
-        </div>
-      </div>
-
-      <div className="border border-gray-100 rounded-2xl max-h-[40vh] overflow-y-auto divide-y divide-gray-50 custom-scrollbar p-1">
-        {orders.map((order) => (
-          <div
-            key={order.id}
-            onClick={() => onToggle(order.id)}
-            className="flex items-center justify-between p-2.5 hover:bg-gray-50 rounded-xl cursor-pointer transition-colors"
-          >
-            <div className="flex flex-col text-right">
-              <span className="font-bold text-gray-800 text-xs">
-                {order.customerName} - {order.brandModel}
-              </span>
-              <span className="text-[10px] text-gray-400 font-mono">
-                {order.id} | {order.customerPhone}
-              </span>
-            </div>
-            <div
-              className={`w-5 h-5 rounded flex items-center justify-center transition-colors ${
-                order.selected ? 'bg-teal-500 text-white' : 'bg-gray-200 text-transparent'
-              }`}
-            >
-              <Check className="w-3.5 h-3.5 stroke-[3]" />
-            </div>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
 
   return (
     <div

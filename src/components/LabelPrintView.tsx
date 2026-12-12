@@ -31,10 +31,17 @@ export const LabelPrintView: React.FC<LabelPrintViewProps> = ({ orderId, qrConte
       quietZonePx: 10,
     });
 
+    const escapedOrderId = String(orderId || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
     const labelHtml = `
       <div class="label-container" dir="rtl">
         ${barcodeSvgHtml}
-        <div class="serial-number">${orderId}</div>
+        <div class="serial-number">${escapedOrderId}</div>
       </div>
     `;
 

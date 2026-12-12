@@ -7,6 +7,7 @@ import { LabelPrintView } from './LabelPrintView';
 import { MaintenanceMediaGallery } from './MaintenanceMediaGallery';
 import { StatusSnapshotBadges } from './StatusSnapshotBadges';
 import { repairGarbledContactName } from '../utils/vcfParser';
+import { showAppToast } from '../utils/appFeedback';
 import { 
   Search, 
   Filter, 
@@ -154,7 +155,15 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
 }) => {
   const canAdd = currentUser?.permissions ? currentUser.permissions.add_orders : true;
   const canEdit = currentUser?.permissions ? currentUser.permissions.edit_orders : true;
-  const canDelete = true;
+  const canDelete = currentUser?.permissions ? currentUser.permissions.delete_orders : true;
+
+  const escapeHtml = (s: unknown): string =>
+    String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
 
   const formatSafeDate = (d?: string | number) => {
     if (!d) return 'غير محدد';
@@ -257,10 +266,11 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
     }
   }, [initialStatusFilter, onClearInitialStatusFilter]);
 
+  const openAddModalRef = useRef<((prefill?: { name: string; phone: string }) => void) | null>(null);
   useEffect(() => {
     if (initialOpenAddModal) {
       if (canAdd) {
-        handleOpenAddModal(initialPrefillCustomer || undefined);
+        openAddModalRef.current?.(initialPrefillCustomer || undefined);
       }
       if (onClearInitialOpenAddModal) {
         onClearInitialOpenAddModal();
@@ -269,7 +279,7 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
         onClearInitialPrefillCustomer();
       }
     }
-  }, [initialOpenAddModal]);
+  }, [initialOpenAddModal, initialPrefillCustomer, canAdd, onClearInitialOpenAddModal, onClearInitialPrefillCustomer]);
   
   // Modals / Selection states
   const [selectedOrder, setSelectedOrder] = useState<MaintenanceOrder | null>(null);
@@ -725,7 +735,7 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
       });
     }
 
-    const orderDate = order.createdAt ? new Date(order.createdAt).toLocaleDateString('ar-SA') : new Date().toLocaleDateString('ar-SA');
+    const orderDate = formatSafeDate(order.createdAt || Date.now());
     const trackingUrl = buildTrackingUrl(order.id, appUrl);
 
     const rightInfoElementsHtml = activeElements.map(el => {
@@ -742,44 +752,44 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
           const centerFontPt = hasQrSide
             ? splitMetrics.getVerticalCenterNameFontPt(mainCenterName)
             : splitMetrics.getCenterNameFontPt(mainCenterName, fontPt);
-          return `<div class="center-name" dir="auto" style="${baseItemStyle} font-size: ${centerFontPt}pt !important; font-weight: 900 !important; letter-spacing: ${hasQrSide ? '0px' : '-0.25px'} !important; line-height: 1 !important;">${mainCenterName}</div>`;
+          return `<div class="center-name" dir="auto" style="${baseItemStyle} font-size: ${centerFontPt}pt !important; font-weight: 900 !important; letter-spacing: ${hasQrSide ? '0px' : '-0.25px'} !important; line-height: 1 !important;">${escapeHtml(mainCenterName)}</div>`;
         }
         case 'center_mobile': {
           const cleanMob = String(centerMobile || '').trim();
           const mobileFontPt = hasQrSide
             ? splitMetrics.getVerticalMobileFontPt(cleanMob)
             : splitMetrics.getCenterMobileFontPt(cleanMob, fontPt);
-          return `<div class="center-mobile" dir="ltr" style="${baseItemStyle} text-overflow: clip !important; font-family: system-ui, -apple-system, 'Cairo', sans-serif !important; font-variant-numeric: tabular-nums !important; font-size: ${mobileFontPt}pt !important; font-weight: ${hasQrSide ? 900 : (el.bold ? 700 : 600)} !important; letter-spacing: ${hasQrSide ? '0px' : '-0.1px'} !important; direction: ltr !important;">${cleanMob}</div>`;
+          return `<div class="center-mobile" dir="ltr" style="${baseItemStyle} text-overflow: clip !important; font-family: system-ui, -apple-system, 'Cairo', sans-serif !important; font-variant-numeric: tabular-nums !important; font-size: ${mobileFontPt}pt !important; font-weight: ${hasQrSide ? 900 : (el.bold ? 700 : 600)} !important; letter-spacing: ${hasQrSide ? '0px' : '-0.1px'} !important; direction: ltr !important;">${escapeHtml(cleanMob)}</div>`;
         }
         case 'customer_name': {
           const txt = `العميل: ${order.customerName || ''}`;
           const fPt = hasQrSide ? splitMetrics.getVerticalInfoFontPt(txt) : fontPt;
-          return `<div dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 800 : 600} !important;">${txt}</div>`;
+          return `<div dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 800 : 600} !important;">${escapeHtml(txt)}</div>`;
         }
         case 'device_model': {
           const txt = `الجهاز: ${order.brandModel || ''}`;
           const fPt = hasQrSide ? splitMetrics.getVerticalInfoFontPt(txt) : fontPt;
-          return `<div dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 800 : 600} !important;">${txt}</div>`;
+          return `<div dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 800 : 600} !important;">${escapeHtml(txt)}</div>`;
         }
         case 'order_date': {
           const txt = `التاريخ: ${orderDate}`;
           const fPt = hasQrSide ? splitMetrics.getVerticalInfoFontPt(txt) : fontPt;
-          return `<div dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 700 : 400} !important;">${txt}</div>`;
+          return `<div dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 700 : 400} !important;">${escapeHtml(txt)}</div>`;
         }
         case 'barcode': {
           if (hasQrSide) {
             return `<div class="barcode-number-readable" dir="ltr" style="margin: 0 !important; padding: 0 !important; height: 100% !important; display: flex !important; align-items: center !important; justify-content: center !important; flex: 0 0 auto !important; overflow: visible !important;">${renderVerticalOrderIdSvg(order.id, splitMetrics)}</div>`;
           }
           const codeFontPt = splitMetrics.getCodeFontPt(order.id, fontPt);
-          return `<div class="barcode-number-readable" dir="ltr" style="${baseItemStyle} overflow: visible !important; text-overflow: clip !important; font-size: ${codeFontPt}pt !important; font-family: system-ui, -apple-system, 'Cairo', sans-serif !important; font-variant-numeric: tabular-nums !important; font-weight: 900 !important; letter-spacing: -0.2px !important; direction: ltr !important; line-height: 1 !important;">${order.id}</div>`;
+          return `<div class="barcode-number-readable" dir="ltr" style="${baseItemStyle} overflow: visible !important; text-overflow: clip !important; font-size: ${codeFontPt}pt !important; font-family: system-ui, -apple-system, 'Cairo', sans-serif !important; font-variant-numeric: tabular-nums !important; font-weight: 900 !important; letter-spacing: -0.2px !important; direction: ltr !important; line-height: 1 !important;">${escapeHtml(order.id)}</div>`;
         }
         case 'custom_text': {
           const txt = el.customContent || 'يرجى إبراز هذا الملصق عند الاستلام';
           const fPt = hasQrSide ? splitMetrics.getVerticalInfoFontPt(txt) : fontPt;
           if (hasQrSide) {
-            return `<div class="custom-text" dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 700 : 500} !important;">${txt}</div>`;
+            return `<div class="custom-text" dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 700 : 500} !important;">${escapeHtml(txt)}</div>`;
           }
-          return `<div class="custom-text" style="margin-top: ${mTopMm}mm !important; margin-bottom: ${mBotMm}mm !important; padding: 0 !important; text-align: ${containerStyles.textAlign} !important; align-self: ${containerStyles.alignItems} !important; max-width: 100% !important; white-space: normal !important; word-break: break-word !important; box-sizing: border-box !important; line-height: ${effectiveLineSpacing} !important; font-size: ${fontPt}pt !important; font-weight: ${el.bold ? 700 : 500} !important;">${txt}</div>`;
+          return `<div class="custom-text" style="margin-top: ${mTopMm}mm !important; margin-bottom: ${mBotMm}mm !important; padding: 0 !important; text-align: ${containerStyles.textAlign} !important; align-self: ${containerStyles.alignItems} !important; max-width: 100% !important; white-space: normal !important; word-break: break-word !important; box-sizing: border-box !important; line-height: ${effectiveLineSpacing} !important; font-size: ${fontPt}pt !important; font-weight: ${el.bold ? 700 : 500} !important;">${escapeHtml(txt)}</div>`;
         }
         default:
           return '';
@@ -1093,8 +1103,10 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
   useEffect(() => {
     return () => {
       if (recognitionRef.current) {
+        const active = recognitionRef.current;
+        recognitionRef.current = null;
         try {
-          recognitionRef.current.stop();
+          active.stop();
         } catch (e) {
           // ignore
         }
@@ -1105,14 +1117,16 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
   const handleVoiceInput = async (field: 'customerName' | 'faultDescription' | 'notes') => {
     const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      alert("عذراً، متصفحك أو جهازك الحالي لا يدعم ميزة التعرف على الصوت. يرجى استخدام متصفح يدعم هذه الخدمة مثل Google Chrome أو Safari.");
+      showAppToast("عذراً، متصفحك أو جهازك الحالي لا يدعم ميزة التعرف على الصوت. يرجى استخدام متصفح يدعم هذه الخدمة مثل Google Chrome أو Safari.", 'info');
       return;
     }
 
     if (listeningField === field) {
       if (recognitionRef.current) {
+        const active = recognitionRef.current;
+        recognitionRef.current = null;
         try {
-          recognitionRef.current.stop();
+          active.stop();
         } catch (e) {
           // ignore
         }
@@ -1121,8 +1135,10 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
       return;
     } else if (listeningField !== null) {
       if (recognitionRef.current) {
+        const prev = recognitionRef.current;
+        recognitionRef.current = null;
         try {
-          recognitionRef.current.stop();
+          prev.stop();
         } catch (e) {
           // ignore
         }
@@ -1135,7 +1151,7 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
       if (!permCheck.granted) {
         const reqRes = await requestMicrophonePermission();
         if (!reqRes.granted) {
-          alert(reqRes.error || "يرجى منح صلاحية استخدام المايكروفون في المتصفح لتتمكن من إدخال المعلومات بالصوت.");
+          showAppToast(reqRes.error || "يرجى منح صلاحية استخدام المايكروفون في المتصفح لتتمكن من إدخال المعلومات بالصوت.", 'error');
           return;
         }
       }
@@ -1150,10 +1166,12 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
       recognition.maxAlternatives = 1;
 
       recognition.onstart = () => {
+        if (recognitionRef.current !== recognition) return;
         setListeningField(field);
       };
 
       recognition.onresult = (event: any) => {
+        if (recognitionRef.current !== recognition) return;
         const transcript = event.results[0][0].transcript;
         if (transcript) {
           let cleanedText = transcript.trim();
@@ -1172,6 +1190,8 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
       };
 
       recognition.onerror = async (event: any) => {
+        if (recognitionRef.current !== recognition) return;
+        recognitionRef.current = null;
         if (event.error === 'no-speech' || event.error === 'aborted') {
           setListeningField(null);
           return;
@@ -1180,17 +1200,19 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
         if (event.error === 'not-allowed') {
           const reqRes = await requestMicrophonePermission();
           if (reqRes.granted) {
-            alert("تم تفعيل صلاحية المايكروفون بنجاح! اضغط على زر المايكروفون مرة أخرى للبدء بالإملاء الصوتي.");
+            showAppToast("تم تفعيل صلاحية المايكروفون بنجاح! اضغط على زر المايكروفون مرة أخرى للبدء بالإملاء الصوتي.", 'success');
           } else {
-            alert(reqRes.error || "يرجى تفعيل صلاحية استخدام الميكروفون في المتصفح لتتمكن من تسجيل الصوت.");
+            showAppToast(reqRes.error || "يرجى تفعيل صلاحية استخدام الميكروفون في المتصفح لتتمكن من تسجيل الصوت.", 'error');
           }
         } else {
-          alert("تعذر التعرف على الصوت بشكل دقيق. يرجى المحاولة مرة أخرى بصوت واضح وبطيء.");
+          showAppToast("تعذر التعرف على الصوت بشكل دقيق. يرجى المحاولة مرة أخرى بصوت واضح وبطيء.", 'error');
         }
         setListeningField(null);
       };
 
       recognition.onend = () => {
+        if (recognitionRef.current !== recognition) return;
+        recognitionRef.current = null;
         setListeningField(null);
       };
 
@@ -1198,6 +1220,7 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
       recognition.start();
     } catch (error) {
       console.warn("Speech recognition creation failed:", error);
+      recognitionRef.current = null;
       setListeningField(null);
     }
   };
@@ -1253,6 +1276,7 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
     setFormPhotos([]);
     setShowAddModal(true);
   };
+  openAddModalRef.current = handleOpenAddModal;
 
 
   const handleOpenDuplicateModal = (order: MaintenanceOrder) => {
@@ -2445,7 +2469,7 @@ export const OrdersView: React.FC<OrdersViewProps> = React.memo(({
                                 const baseFontPt = splitMetrics.compactFontPt ?? Math.min(elMetrics.fontSizePt, splitMetrics.isNarrowWidth ? 8 : 11);
                                 const mTopMm = splitMetrics.isCompactHeight ? 0 : Math.min(elMetrics.marginTopMm, 0.4);
                                 const mBotMm = splitMetrics.isCompactHeight ? 0.2 : Math.min(elMetrics.marginBottomMm, 0.5);
-                                const orderDateStr = showPrintLabel.createdAt ? new Date(showPrintLabel.createdAt).toLocaleDateString('ar-SA') : new Date().toLocaleDateString('ar-SA');
+                                const orderDateStr = formatSafeDate(showPrintLabel.createdAt || Date.now());
 
                                 return (
                                   <div

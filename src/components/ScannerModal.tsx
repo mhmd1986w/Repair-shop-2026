@@ -117,6 +117,17 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({
   const customersRef = useRef(customers);
   customersRef.current = customers;
 
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (usbFlushTimerRef.current !== null) {
+        window.clearTimeout(usbFlushTimerRef.current);
+        usbFlushTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const stopCameraStream = useCallback(() => {
     if (loopTimerRef.current !== null) {
       window.clearTimeout(loopTimerRef.current);
@@ -419,7 +430,8 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({
       }
 
       const now = Date.now();
-      if (now - lastKeyTime > 220 && !flushTimer) {
+      const delta = now - lastKeyTime;
+      if (delta > 220 && flushTimer === null) {
         hidBuffer = '';
       }
       lastKeyTime = now;
@@ -440,8 +452,9 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({
 
       if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
         hidBuffer += e.key;
-        if (flushTimer !== null) {
-          window.clearTimeout(flushTimer);
+        const isRapidScanBurst = delta > 0 && delta <= 80 && hidBuffer.length >= 3;
+        if (flushTimer !== null || isRapidScanBurst) {
+          if (flushTimer !== null) window.clearTimeout(flushTimer);
           flushTimer = window.setTimeout(flushHidBuffer, 180);
         }
       }
@@ -544,14 +557,6 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({
       // ignore unsupported zoom constraint
     }
   };
-
-  useEffect(() => {
-    return () => {
-      if (usbFlushTimerRef.current !== null) {
-        window.clearTimeout(usbFlushTimerRef.current);
-      }
-    };
-  }, []);
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1215,8 +1220,14 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({
                       const val = e.target.value;
                       setManualCode(val);
                       if (scanHint) setScanHint(null);
-                      if (usbFlushTimerRef.current !== null) {
-                        window.clearTimeout(usbFlushTimerRef.current);
+                      const shouldAutoFlush =
+                        usbFlushTimerRef.current !== null ||
+                        /[\r\n]/.test(val) ||
+                        (val.trim().length >= 6 && (/[:：]/.test(val) || /^https?:\/\//i.test(val.trim())));
+                      if (shouldAutoFlush) {
+                        if (usbFlushTimerRef.current !== null) {
+                          window.clearTimeout(usbFlushTimerRef.current);
+                        }
                         usbFlushTimerRef.current = window.setTimeout(() => {
                           usbFlushTimerRef.current = null;
                           const fullText = (usbInputRef.current?.value || '').trim();

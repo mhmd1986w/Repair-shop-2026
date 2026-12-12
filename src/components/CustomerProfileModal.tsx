@@ -29,7 +29,7 @@ import {
   RefreshCw,
   Download
 } from 'lucide-react';
-import { getWhatsAppLink, openWhatsAppDirectly, buildStatusHistorySnapshot, getOrderFinancials, getStatusArabicLabel } from '../lib/notifications';
+import { getWhatsAppLink, openWhatsAppDirectly, openSmsDirectly, buildStatusHistorySnapshot, getOrderFinancials, getStatusArabicLabel } from '../lib/notifications';
 import { PreNotificationModal } from './PreNotificationModal';
 import { StatusSnapshotBadges } from './StatusSnapshotBadges';
 import {
@@ -143,28 +143,53 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
 
   // Clean strings for fuzzy & exact matching
   const cleanPhone = (resolvedCustomer?.phone || customerPhone || '').replace(/[\s-+]/g, '');
-  const cleanName = (resolvedCustomer?.name || customerName || '').trim().toLowerCase();
+  const normalizedTargetName = normalizeCustomerNameKey(resolvedCustomer?.name || customerName || '');
+
+  const escapeHtml = (s: unknown): string =>
+    String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+  const formatSafeDate = (d?: string | number): string => {
+    if (!d) return 'غير محدد';
+    try {
+      if (typeof d === 'string') {
+        const ymdMatch = d.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (ymdMatch) {
+          const dtLocal = new Date(Number(ymdMatch[1]), Number(ymdMatch[2]) - 1, Number(ymdMatch[3]), 12, 0, 0);
+          return dtLocal.toLocaleDateString('ar-SA');
+        }
+      }
+      const dt = new Date(d);
+      if (isNaN(dt.getTime())) return typeof d === 'string' ? d : 'غير محدد';
+      return dt.toLocaleDateString('ar-SA');
+    } catch {
+      return typeof d === 'string' ? d : 'غير محدد';
+    }
+  };
 
   // Find all maintenance orders for this customer
   const customerOrders = useMemo(() => {
+    const targetRawPhone = resolvedCustomer?.phone || customerPhone || '';
     return orders.filter(o => {
       if (isContactOrder(o)) return false;
       if (resolvedCustomer) {
         if (o.customerId && o.customerId === resolvedCustomer.id) return true;
         if (o.customerBarcode && resolvedCustomer.customerBarcode && o.customerBarcode.toUpperCase() === resolvedCustomer.customerBarcode.toUpperCase()) return true;
       }
-      const orderPhone = (o.customerPhone || '').replace(/[\s-+]/g, '');
-      const orderName = (o.customerName || '').trim().toLowerCase();
-
-      if (cleanPhone && orderPhone && (orderPhone === cleanPhone || orderPhone.includes(cleanPhone) || cleanPhone.includes(orderPhone))) {
+      if (targetRawPhone && o.customerPhone && phonesMatch(o.customerPhone, targetRawPhone)) {
         return true;
       }
-      if (cleanName && orderName && (orderName === cleanName || orderName.includes(cleanName) || cleanName.includes(orderName))) {
+      const orderNameKey = normalizeCustomerNameKey(o.customerName || '');
+      if (normalizedTargetName && orderNameKey && orderNameKey === normalizedTargetName && (!targetRawPhone || !o.customerPhone)) {
         return true;
       }
       return false;
     }).sort((a, b) => b.createdAt - a.createdAt);
-  }, [orders, cleanPhone, cleanName, resolvedCustomer]);
+  }, [orders, resolvedCustomer, customerPhone, normalizedTargetName]);
 
   // Derive most accurate display phone, name, and persistent customerBarcode
   const displayPhone = resolvedCustomer?.phone || customerOrders[0]?.customerPhone || customerPhone || 'غير مسجل';
@@ -286,11 +311,11 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
     const bodyContent = `
       <div class="card">
         <div class="meta">
-          <div class="center">${centerName}${centerMobile ? ` · ${centerMobile}` : ''}</div>
-          <div class="cust">${displayName}</div>
-          ${displayPhone && displayPhone !== 'غير مسجل' ? `<div class="phone">${displayPhone}</div>` : ''}
+          <div class="center">${escapeHtml(centerName)}${centerMobile ? ` · ${escapeHtml(centerMobile)}` : ''}</div>
+          <div class="cust">${escapeHtml(displayName)}</div>
+          ${displayPhone && displayPhone !== 'غير مسجل' ? `<div class="phone">${escapeHtml(displayPhone)}</div>` : ''}
           <div class="tag">QR معلومات الزبون</div>
-          ${primaryOrderId ? `<div class="code">${primaryOrderId}</div>` : ''}
+          ${primaryOrderId ? `<div class="code">${escapeHtml(primaryOrderId)}</div>` : ''}
         </div>
         <div class="qr-box">
           ${qrSvgHtml}
@@ -302,7 +327,7 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
       <html dir="rtl" lang="ar">
         <head>
           <meta charset="utf-8" />
-          <title>بطاقة QR الزبون - ${displayName}</title>
+          <title>بطاقة QR الزبون - ${escapeHtml(displayName)}</title>
           <style>${stickerStyle}</style>
         </head>
         <body>${bodyContent}</body>
@@ -348,19 +373,20 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
 
   // Find all notification logs sent to this customer
   const customerLogs = useMemo(() => {
+    const targetRawPhone = resolvedCustomer?.phone || customerPhone || '';
+    const orderIdsSet = new Set(customerOrders.map((o) => o.id));
     return notificationLogs.filter(log => {
-      const logPhone = (log.customerPhone || '').replace(/[\s-+]/g, '');
-      const logName = (log.customerName || '').trim().toLowerCase();
-
-      if (cleanPhone && logPhone && (logPhone === cleanPhone || logPhone.includes(cleanPhone) || cleanPhone.includes(logPhone))) {
+      if (log.orderId && orderIdsSet.has(log.orderId)) return true;
+      if (targetRawPhone && log.customerPhone && phonesMatch(log.customerPhone, targetRawPhone)) {
         return true;
       }
-      if (cleanName && logName && (logName === cleanName || logName.includes(cleanName) || cleanName.includes(logName))) {
+      const logNameKey = normalizeCustomerNameKey(log.customerName || '');
+      if (normalizedTargetName && logNameKey && logNameKey === normalizedTargetName && (!targetRawPhone || !log.customerPhone)) {
         return true;
       }
       return false;
     }).sort((a, b) => b.timestamp - a.timestamp);
-  }, [notificationLogs, cleanPhone, cleanName]);
+  }, [notificationLogs, resolvedCustomer, customerPhone, normalizedTargetName, customerOrders]);
 
   // Metrics computation
   const totalOrdersCount = customerOrders.length;
@@ -482,7 +508,7 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
       <html dir="rtl" lang="ar">
         <head>
           <meta charset="utf-8">
-          <title>تقرير الصيانة الشامل للعميل - ${displayName}</title>
+          <title>تقرير الصيانة الشامل للعميل - ${escapeHtml(displayName)}</title>
           <style>
             body { font-family: 'Cairo', system-ui, sans-serif; margin: 20px; direction: rtl; color: #111; line-height: 1.5; }
             .header { text-align: center; border-bottom: 2px solid #0d9488; padding-bottom: 12px; margin-bottom: 16px; }
@@ -503,18 +529,18 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
         </head>
         <body>
           <div class="header">
-            <div class="center-name">${centerName}</div>
+            <div class="center-name">${escapeHtml(centerName)}</div>
             <div style="font-size: 14px; color: #64748b; margin-top: 4px;">تقرير سجل الصيانة الشامل والأجهزة المسجلة للزبون</div>
             <div style="font-size: 11px; color: #94a3b8; margin-top: 2px;">تاريخ استخراج التقرير: ${new Date().toLocaleString('ar-SA')}</div>
           </div>
 
           <div class="customer-info">
             <div style="flex: 1; display: flex; flex-wrap: wrap; gap: 12px 24px;">
-              <div><strong>اسم الزبون:</strong> ${displayName}</div>
-              <div><strong>رقم الهاتف:</strong> <span dir="ltr">${displayPhone}</span></div>
-              ${customerOrders[0]?.id ? `<div><strong>آخر رقم طلب:</strong> <span dir="ltr" style="font-family: monospace; font-weight: bold;">${customerOrders[0].id}</span></div>` : ''}
+              <div><strong>اسم الزبون:</strong> ${escapeHtml(displayName)}</div>
+              <div><strong>رقم الهاتف:</strong> <span dir="ltr">${escapeHtml(displayPhone)}</span></div>
+              ${customerOrders[0]?.id ? `<div><strong>آخر رقم طلب:</strong> <span dir="ltr" style="font-family: monospace; font-weight: bold;">${escapeHtml(customerOrders[0].id)}</span></div>` : ''}
               <div><strong>إجمالي الأجهزة:</strong> ${totalOrdersCount} جهاز</div>
-              <div><strong>إجمالي المبالغ:</strong> ${totalCostSum} ${currencyName}</div>
+              <div><strong>إجمالي المبالغ:</strong> ${totalCostSum} ${escapeHtml(currencyName)}</div>
             </div>
             ${customerQrSvg ? `<div style="background:#fff;padding:4px;border:1px solid #cbd5e1;border-radius:6px;text-align:center;">${customerQrSvg}</div>` : ''}
           </div>
@@ -542,13 +568,13 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
             <tbody>
               ${customerOrders.map(o => `
                 <tr>
-                  <td style="font-family: monospace; font-weight: bold;">${o.id}</td>
-                  <td><strong>${o.deviceType}</strong> - ${o.brandModel}</td>
-                  <td style="font-family: monospace;">${o.serialNumber || '-'}</td>
-                  <td>${o.status}</td>
-                  <td>${new Date(o.createdAt).toLocaleDateString('ar-SA')}</td>
-                  <td>${o.faultDescription || '-'}</td>
-                  <td style="font-weight: bold;">${o.actualCost !== undefined ? o.actualCost : o.estimatedCost} ${o.currency || currencyName}</td>
+                  <td style="font-family: monospace; font-weight: bold;">${escapeHtml(o.id)}</td>
+                  <td><strong>${escapeHtml(o.deviceType)}</strong> - ${escapeHtml(o.brandModel)}</td>
+                  <td style="font-family: monospace;">${escapeHtml(o.serialNumber || '-')}</td>
+                  <td>${escapeHtml(getStatusArabicLabel(o.status))}</td>
+                  <td>${escapeHtml(formatSafeDate(o.createdAt))}</td>
+                  <td>${escapeHtml(o.faultDescription || '-')}</td>
+                  <td style="font-weight: bold;">${o.actualCost !== undefined ? o.actualCost : o.estimatedCost} ${escapeHtml(o.currency || currencyName)}</td>
                 </tr>
                 ${o.photos && o.photos.length > 0 ? `
                 <tr>
@@ -557,8 +583,8 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
                     <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px;">
                       ${o.photos.map(p => `
                         <div style="border: 1px solid #cbd5e1; border-radius: 6px; padding: 4px; background: white; text-align: center;">
-                          <img src="${p.url}" style="width: 75px; height: 55px; object-fit: cover; border-radius: 4px; display: block;" />
-                          <div style="font-size: 9px; color: #475569; margin-top: 2px; max-width: 75px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${p.stageLabel}</div>
+                          <img src="${escapeHtml(p.url)}" style="width: 75px; height: 55px; object-fit: cover; border-radius: 4px; display: block;" />
+                          <div style="font-size: 9px; color: #475569; margin-top: 2px; max-width: 75px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(p.stageLabel)}</div>
                         </div>
                       `).join('')}
                     </div>
@@ -570,7 +596,7 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
           </table>
 
           <div style="margin-top: 40px; text-align: center; font-size: 11px; color: #94a3b8; border-top: 1px dashed #cbd5e1; padding-top: 12px;">
-            تم إصدار هذا التقرير آلياً عبر نظام إدارة الصيانة الذكي لمركز: ${centerName}
+            تم إصدار هذا التقرير آلياً عبر نظام إدارة الصيانة الذكي لمركز: ${escapeHtml(centerName)}
           </div>
         </body>
       </html>
@@ -637,7 +663,7 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
       });
     }
 
-    const orderDate = order.createdAt ? new Date(order.createdAt).toLocaleDateString('ar-SA') : new Date().toLocaleDateString('ar-SA');
+    const orderDate = formatSafeDate(order.createdAt || Date.now());
     const trackingUrl = buildTrackingUrl(order.id, effectiveAppUrl);
 
     const rightInfoElementsHtml = activeElements.map(el => {
@@ -654,44 +680,44 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
           const centerFontPt = hasQrSide
             ? splitMetrics.getVerticalCenterNameFontPt(mainCenterName)
             : splitMetrics.getCenterNameFontPt(mainCenterName, fontPt);
-          return `<div class="center-name" dir="auto" style="${baseItemStyle} font-size: ${centerFontPt}pt !important; font-weight: 900 !important; letter-spacing: ${hasQrSide ? '0px' : '-0.25px'} !important; line-height: 1 !important;">${mainCenterName}</div>`;
+          return `<div class="center-name" dir="auto" style="${baseItemStyle} font-size: ${centerFontPt}pt !important; font-weight: 900 !important; letter-spacing: ${hasQrSide ? '0px' : '-0.25px'} !important; line-height: 1 !important;">${escapeHtml(mainCenterName)}</div>`;
         }
         case 'center_mobile': {
           const cleanMob = String(centerMobile || '').trim();
           const mobileFontPt = hasQrSide
             ? splitMetrics.getVerticalMobileFontPt(cleanMob)
             : splitMetrics.getCenterMobileFontPt(cleanMob, fontPt);
-          return `<div class="center-mobile" dir="ltr" style="${baseItemStyle} text-overflow: clip !important; font-family: system-ui, -apple-system, 'Cairo', sans-serif !important; font-variant-numeric: tabular-nums !important; font-size: ${mobileFontPt}pt !important; font-weight: ${hasQrSide ? 900 : (el.bold ? 700 : 600)} !important; letter-spacing: ${hasQrSide ? '0px' : '-0.1px'} !important; direction: ltr !important;">${cleanMob}</div>`;
+          return `<div class="center-mobile" dir="ltr" style="${baseItemStyle} text-overflow: clip !important; font-family: system-ui, -apple-system, 'Cairo', sans-serif !important; font-variant-numeric: tabular-nums !important; font-size: ${mobileFontPt}pt !important; font-weight: ${hasQrSide ? 900 : (el.bold ? 700 : 600)} !important; letter-spacing: ${hasQrSide ? '0px' : '-0.1px'} !important; direction: ltr !important;">${escapeHtml(cleanMob)}</div>`;
         }
         case 'customer_name': {
-          const txt = `العميل: ${order.customerName}`;
+          const txt = `العميل: ${order.customerName || ''}`;
           const fPt = hasQrSide ? splitMetrics.getVerticalInfoFontPt(txt) : fontPt;
-          return `<div class="customer-name" dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 800 : 600} !important;">${txt}</div>`;
+          return `<div class="customer-name" dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 800 : 600} !important;">${escapeHtml(txt)}</div>`;
         }
         case 'device_model': {
-          const txt = `الجهاز: ${order.brandModel}`;
+          const txt = `الجهاز: ${order.brandModel || ''}`;
           const fPt = hasQrSide ? splitMetrics.getVerticalInfoFontPt(txt) : fontPt;
-          return `<div class="device-model" dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 800 : 600} !important;">${txt}</div>`;
+          return `<div class="device-model" dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 800 : 600} !important;">${escapeHtml(txt)}</div>`;
         }
         case 'order_date': {
           const txt = `التاريخ: ${orderDate}`;
           const fPt = hasQrSide ? splitMetrics.getVerticalInfoFontPt(txt) : fontPt;
-          return `<div class="order-date" dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 700 : 400} !important;">${txt}</div>`;
+          return `<div class="order-date" dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 700 : 400} !important;">${escapeHtml(txt)}</div>`;
         }
         case 'barcode': {
           if (hasQrSide) {
             return `<div class="barcode-code-text" dir="ltr" style="margin: 0 !important; padding: 0 !important; height: 100% !important; display: flex !important; align-items: center !important; justify-content: center !important; flex: 0 0 auto !important; overflow: visible !important;">${renderVerticalOrderIdSvg(order.id, splitMetrics)}</div>`;
           }
           const codeFontPt = splitMetrics.getCodeFontPt(order.id, fontPt);
-          return `<div class="barcode-code-text" dir="ltr" style="${baseItemStyle} overflow: visible !important; text-overflow: clip !important; font-size: ${codeFontPt}pt !important; font-family: system-ui, -apple-system, 'Cairo', sans-serif !important; font-variant-numeric: tabular-nums !important; font-weight: 900 !important; letter-spacing: -0.2px !important; direction: ltr !important; line-height: 1 !important;">${order.id}</div>`;
+          return `<div class="barcode-code-text" dir="ltr" style="${baseItemStyle} overflow: visible !important; text-overflow: clip !important; font-size: ${codeFontPt}pt !important; font-family: system-ui, -apple-system, 'Cairo', sans-serif !important; font-variant-numeric: tabular-nums !important; font-weight: 900 !important; letter-spacing: -0.2px !important; direction: ltr !important; line-height: 1 !important;">${escapeHtml(order.id)}</div>`;
         }
         case 'custom_text': {
           const txt = el.customContent || 'يرجى إبراز هذا الملصق عند الاستلام';
           const fPt = hasQrSide ? splitMetrics.getVerticalInfoFontPt(txt) : fontPt;
           if (hasQrSide) {
-            return `<div dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 700 : 500} !important;">${txt}</div>`;
+            return `<div dir="auto" style="${baseItemStyle} font-size: ${fPt}pt !important; font-weight: ${el.bold ? 700 : 500} !important;">${escapeHtml(txt)}</div>`;
           }
-          return `<div style="margin-top: ${mTopMm}mm !important; margin-bottom: ${mBotMm}mm !important; padding: 0 !important; text-align: ${containerStyles.textAlign} !important; align-self: ${containerStyles.alignItems} !important; max-width: 100% !important; white-space: normal !important; word-break: break-word !important; box-sizing: border-box !important; line-height: ${effectiveLineSpacing} !important; font-size: ${fontPt}pt !important; font-weight: ${el.bold ? 700 : 500} !important;">${txt}</div>`;
+          return `<div style="margin-top: ${mTopMm}mm !important; margin-bottom: ${mBotMm}mm !important; padding: 0 !important; text-align: ${containerStyles.textAlign} !important; align-self: ${containerStyles.alignItems} !important; max-width: 100% !important; white-space: normal !important; word-break: break-word !important; box-sizing: border-box !important; line-height: ${effectiveLineSpacing} !important; font-size: ${fontPt}pt !important; font-weight: ${el.bold ? 700 : 500} !important;">${escapeHtml(txt)}</div>`;
         }
         default:
           return '';
@@ -804,7 +830,7 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
       <html dir="rtl" lang="ar">
         <head>
           <meta charset="utf-8">
-          <title>ملصق صيانة - ${order.id}</title>
+          <title>ملصق صيانة - ${escapeHtml(order.id)}</title>
           <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&family=Tajawal:wght@400;500;700;800;900&display=swap" crossorigin="anonymous" />
           <style>
             html, body {
@@ -884,8 +910,8 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
       marginModules: 2,
       errorCorrectionLevel: 'M',
     });
-    const createdDateFormatted = order.createdAt ? new Date(order.createdAt).toLocaleDateString('ar-SA') : new Date().toLocaleDateString('ar-SA');
-    const expectedDateFormatted = order.expectedDeliveryDate ? new Date(order.expectedDeliveryDate).toLocaleDateString('ar-SA') : 'غير محدد';
+    const createdDateFormatted = formatSafeDate(order.createdAt || Date.now());
+    const expectedDateFormatted = formatSafeDate(order.expectedDeliveryDate);
     const costDisplay = order.actualCost !== undefined ? order.actualCost : order.estimatedCost;
 
     const receiptWidth = rcptSize === '58mm' ? '58mm' : (rcptSize === 'A4' ? '210mm' : (rcptSize === 'A5' ? '148mm' : '80mm'));
@@ -1014,56 +1040,56 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
     const contentHtml = `
       <div class="receipt-sheet" dir="rtl">
         <div class="header">
-          ${centerLogo ? `<img src="${centerLogo}" class="logo" alt="logo" />` : ''}
-          <div class="store-title">${mainCenterName}</div>
-          <div class="store-sub">بإشراف: ${engineerName} • جوال: <span dir="ltr">${centerMobile}</span></div>
-          <div class="store-sub">${countryName} (${countryDialCode}+)</div>
+          ${centerLogo ? `<img src="${escapeHtml(centerLogo)}" class="logo" alt="logo" />` : ''}
+          <div class="store-title">${escapeHtml(mainCenterName)}</div>
+          <div class="store-sub">بإشراف: ${escapeHtml(engineerName)} • جوال: <span dir="ltr">${escapeHtml(centerMobile)}</span></div>
+          <div class="store-sub">${escapeHtml(countryName)} (${escapeHtml(countryDialCode)}+)</div>
           <div class="badge-title">إيصال استلام جهاز للصيانة</div>
         </div>
 
         <div class="barcode-box" style="background: #ffffff; display: flex; flex-direction: column; align-items: center;">
           ${barcodeSvgHtml || ''}
-          <div style="font-family: 'Courier New', Courier, monospace; font-size: 11pt; font-weight: 900; letter-spacing: 0.8px; margin-top: 1mm;" dir="ltr">${order.id}</div>
+          <div style="font-family: 'Courier New', Courier, monospace; font-size: 11pt; font-weight: 900; letter-spacing: 0.8px; margin-top: 1mm;" dir="ltr">${escapeHtml(order.id)}</div>
         </div>
 
         <div class="info-list">
           <div class="info-row">
             <span class="info-label">اسم الزبون:</span>
-            <span class="info-val">${order.customerName}</span>
+            <span class="info-val">${escapeHtml(order.customerName)}</span>
           </div>
           <div class="info-row">
             <span class="info-label">رقم الهاتف:</span>
-            <span class="info-val" dir="ltr">${order.customerPhone}</span>
+            <span class="info-val" dir="ltr">${escapeHtml(order.customerPhone)}</span>
           </div>
           <div class="info-row">
             <span class="info-label">الجهاز والموديل:</span>
-            <span class="info-val">${order.deviceType} • ${order.brandModel}</span>
+            <span class="info-val">${escapeHtml(order.deviceType)} • ${escapeHtml(order.brandModel)}</span>
           </div>
           ${order.serialNumber ? `
           <div class="info-row">
             <span class="info-label">الرقم التسلسلي S/N:</span>
-            <span class="info-val" style="font-family: monospace;" dir="ltr">${order.serialNumber}</span>
+            <span class="info-val" style="font-family: monospace;" dir="ltr">${escapeHtml(order.serialNumber)}</span>
           </div>` : ''}
           <div class="info-row">
             <span class="info-label">العطل / المشكلة:</span>
-            <span class="info-val">${order.faultDescription || 'فحص وصيانة عامة'}</span>
+            <span class="info-val">${escapeHtml(order.faultDescription || 'فحص وصيانة عامة')}</span>
           </div>
           <div class="info-row">
             <span class="info-label">تاريخ الاستلام:</span>
-            <span class="info-val">${createdDateFormatted}</span>
+            <span class="info-val">${escapeHtml(createdDateFormatted)}</span>
           </div>
           <div class="info-row">
             <span class="info-label">موعد التسليم المتوقع:</span>
-            <span class="info-val">${expectedDateFormatted}</span>
+            <span class="info-val">${escapeHtml(expectedDateFormatted)}</span>
           </div>
           <div class="info-row">
             <span class="info-label">الفني المسؤول:</span>
-            <span class="info-val">${order.technician || engineerName}</span>
+            <span class="info-val">${escapeHtml(order.technician || engineerName)}</span>
           </div>
         </div>
 
         <div class="cost-highlight">
-          التكلفة التقديرية: ${costDisplay} ${order.currency || currencyName}
+          التكلفة التقديرية: ${costDisplay} ${escapeHtml(order.currency || currencyName)}
         </div>
 
         <div class="qr-row">
@@ -1075,7 +1101,7 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
 
         <div class="terms-box">
           <strong>شروط وأحكام الصيانة المعتمدة:</strong><br/>
-          ${rcptTermsText.split('\n').map(l => `<div>• ${l}</div>`).join('')}
+          ${rcptTermsText.split('\n').map(l => `<div>• ${escapeHtml(l)}</div>`).join('')}
         </div>
 
         <div class="footer">
@@ -1089,7 +1115,7 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
       <html dir="rtl" lang="ar">
         <head>
           <meta charset="utf-8">
-          <title>إيصال استلام صيانة - ${order.id}</title>
+          <title>إيصال استلام صيانة - ${escapeHtml(order.id)}</title>
           <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&display=swap" crossorigin="anonymous" />
           <style>
             html, body { margin: 0; padding: 8px; background: #ffffff; }
@@ -1685,17 +1711,14 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
               onSaveOrder(updatedOrder);
             }
             setPreNotificationTarget(null);
-            setStatusUpdateSuccess(`✓ تم تحديث مرحلة الجهاز إلى: ${updatedOrder.status}`);
+            setStatusUpdateSuccess(`✓ تم تحديث مرحلة الجهاز إلى: ${getStatusArabicLabel(updatedOrder.status)}`);
             setTimeout(() => setStatusUpdateSuccess(null), 4000);
 
             if (shouldDispatch) {
               if (channel === 'whatsapp') {
                 openWhatsAppDirectly(updatedOrder.customerPhone, finalMessage);
               } else if (channel === 'sms') {
-                const cleanPhone = (updatedOrder.customerPhone || '').replace(/[\s()-]/g, '');
-                if (cleanPhone) {
-                  window.location.href = `sms:${cleanPhone}?body=${encodeURIComponent(finalMessage)}`;
-                }
+                openSmsDirectly(updatedOrder.customerPhone, finalMessage);
               }
 
               if (onLogNotification) {

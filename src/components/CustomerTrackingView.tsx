@@ -5,21 +5,25 @@ import { Search, MapPin, Calendar, CreditCard, Clock, Wrench, ShieldCheck, HelpC
 import { QRCodeGenerator } from './QRCodeGenerator';
 import { buildTrackingUrl } from '../utils/appDomain';
 import { extractScannedBarcodeId } from '../utils/barcode';
-import { resolveScannedOrderId } from '../utils/customerBarcode';
+import { resolveScannedOrderId, phonesMatch } from '../utils/customerBarcode';
 import { StatusSnapshotBadges } from './StatusSnapshotBadges';
+import { getOrderFinancials } from '../lib/notifications';
+import { showAppToast } from '../utils/appFeedback';
 
 interface CustomerTrackingViewProps {
   initialOrderId?: string;
   onScanClick: () => void;
   scannedOrderId?: string | null;
   onClearScan?: () => void;
+  onBackToLogin?: () => void;
 }
 
 export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({ 
   initialOrderId = '', 
   onScanClick, 
   scannedOrderId,
-  onClearScan
+  onClearScan,
+  onBackToLogin,
 }) => {
   const [orderId, setOrderId] = useState(initialOrderId);
   const [order, setOrder] = useState<MaintenanceOrder | null>(null);
@@ -42,6 +46,35 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
 
   const currencyName = localStorage.getItem('currencyName') || 'دينار';
 
+  const formatSafeDate = (d?: string | number) => {
+    if (!d) return 'غير محدد';
+    try {
+      if (typeof d === 'string') {
+        const ymdMatch = d.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (ymdMatch) {
+          const dtLocal = new Date(Number(ymdMatch[1]), Number(ymdMatch[2]) - 1, Number(ymdMatch[3]), 12, 0, 0);
+          return dtLocal.toLocaleDateString('ar-SA');
+        }
+      }
+      const dt = new Date(d);
+      if (isNaN(dt.getTime())) return typeof d === 'string' ? d : 'غير محدد';
+      return dt.toLocaleDateString('ar-SA');
+    } catch {
+      return typeof d === 'string' ? d : 'غير محدد';
+    }
+  };
+
+  const formatSafeDateTime = (d?: string | number) => {
+    if (!d) return 'غير محدد';
+    try {
+      const dt = new Date(d);
+      if (isNaN(dt.getTime())) return typeof d === 'string' ? d : 'غير محدد';
+      return dt.toLocaleString('ar-SA');
+    } catch {
+      return typeof d === 'string' ? d : 'غير محدد';
+    }
+  };
+
   // Auto search if initialOrderId or scannedOrderId is provided
   const triggerSearch = async (idToSearch: string) => {
     if (!idToSearch.trim()) return;
@@ -54,8 +87,11 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
     setReviewComment('');
     setReviewSuccess(false);
     try {
-      const allOrders = await dbService.getOrders();
-      const resolvedId = resolveScannedOrderId(idToSearch, allOrders);
+      const [allOrders, allCustomers] = await Promise.all([
+        dbService.getOrders(),
+        dbService.getCustomers(),
+      ]);
+      const resolvedId = resolveScannedOrderId(idToSearch, allOrders, allCustomers);
       if (resolvedId && resolvedId !== idToSearch.trim()) {
         setOrderId(resolvedId);
       }
@@ -64,12 +100,13 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
       
       // Find orders matching the ID, phone, serial number, or customer name
       const cleanTerm = term.replace(/[\s-+]/g, '');
+      const hasEnoughDigits = cleanTerm.replace(/[^\d]/g, '').length >= 6;
       const matched = allOrders.filter(
         (o: MaintenanceOrder) => 
           (((o.id || '').toUpperCase() === term || 
-          (Boolean(cleanTerm) && o.customerPhone && o.customerPhone.replace(/[\s-+]/g, '') === cleanTerm) ||
+          (hasEnoughDigits && o.customerPhone && phonesMatch(o.customerPhone, idToSearch)) ||
           (o.serialNumber && o.serialNumber.toUpperCase() === term) ||
-          (o.customerName && o.customerName.toUpperCase().includes(term)))) &&
+          (o.customerName && o.customerName.trim().toUpperCase() === term))) &&
           !isContactOrder(o)
       );
 
@@ -97,7 +134,7 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
         const history = hasPhone
           ? allOrders.filter(
               (o: MaintenanceOrder) => 
-                o.customerPhone === latestMatching.customerPhone && 
+                phonesMatch(o.customerPhone, latestMatching.customerPhone) && 
                 !devOrderIds.has(o.id) &&
                 !isContactOrder(o)
             )
@@ -155,22 +192,34 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
       setReviewSuccess(true);
     } catch (err) {
       console.error('Failed to submit review:', err);
-      alert('حدث خطأ أثناء إرسال التقييم. يرجى المحاولة لاحقاً.');
+      showAppToast('حدث خطأ أثناء إرسال التقييم. يرجى المحاولة لاحقاً.', 'error');
     } finally {
       setReviewSubmitting(false);
     }
   };
 
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        const active = recognitionRef.current;
+        recognitionRef.current = null;
+        try { active.stop(); } catch (_) {}
+      }
+    };
+  }, []);
+
   const handleVoiceInput = () => {
     const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      alert("عذراً، متصفحك أو جهازك الحالي لا يدعم ميزة التعرف على الصوت. يرجى استخدام متصفح يدعم هذه الخدمة مثل Google Chrome أو Safari.");
+      showAppToast("عذراً، متصفحك أو جهازك الحالي لا يدعم ميزة التعرف على الصوت. يرجى استخدام متصفح يدعم هذه الخدمة مثل Google Chrome أو Safari.", 'info');
       return;
     }
 
     if (isListening) {
       if (recognitionRef.current) {
-        try { recognitionRef.current.stop(); } catch (e) {}
+        const active = recognitionRef.current;
+        recognitionRef.current = null;
+        try { active.stop(); } catch (e) {}
       }
       setIsListening(false);
       return;
@@ -183,10 +232,12 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
       recognition.maxAlternatives = 1;
 
       recognition.onstart = () => {
+        if (recognitionRef.current !== recognition) return;
         setIsListening(true);
       };
 
       recognition.onresult = (event: any) => {
+        if (recognitionRef.current !== recognition) return;
         const transcript = event.results[0][0].transcript;
         if (transcript) {
           let cleanedText = transcript.trim();
@@ -199,14 +250,18 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
       };
 
       recognition.onerror = (event: any) => {
+        if (recognitionRef.current !== recognition) return;
+        recognitionRef.current = null;
         console.error("Speech recognition error:", event.error);
         if (event.error === 'not-allowed') {
-          alert("يرجى تفعيل صلاحية استخدام الميكروفون في المتصفح لتتمكن من تسجيل الصوت.");
+          showAppToast("يرجى تفعيل صلاحية استخدام الميكروفون في المتصفح لتتمكن من تسجيل الصوت.", 'error');
         }
         setIsListening(false);
       };
 
       recognition.onend = () => {
+        if (recognitionRef.current !== recognition) return;
+        recognitionRef.current = null;
         setIsListening(false);
       };
 
@@ -214,6 +269,7 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
       recognition.start();
     } catch (e) {
       console.error("Failed to start speech recognition:", e);
+      recognitionRef.current = null;
       setIsListening(false);
     }
   };
@@ -226,6 +282,8 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
         return { label: 'تحت الفحص والتشخيص', color: 'bg-purple-100 text-purple-800 border-purple-200', desc: 'يقوم الفني حالياً بفحص الجهاز لتحديد العطل والمكونات المطلوبة.' };
       case DeviceStatus.REPAIRING:
         return { label: 'تحت الإصلاح والعمل', color: 'bg-amber-100 text-amber-800 border-amber-200', desc: 'جاري العمل على صيانة واستبدال الأجزاء التالفة في الجهاز.' };
+      case DeviceStatus.PENDING:
+        return { label: 'قيد الانتظار / انتظار القطع', color: 'bg-sky-100 text-sky-800 border-sky-200', desc: 'الجهاز بانتظار توفر قطعة غيار أو موافقة العميل لاستكمال الصيانة.' };
       case DeviceStatus.READY:
         return { label: 'جاهز للاستلام 🎉', color: 'bg-emerald-100 text-emerald-800 border-emerald-200', desc: 'تم الانتهاء من الصيانة وتجربة الجهاز بنجاح وهو بانتظار استلامك.' };
       case DeviceStatus.DELIVERED:
@@ -261,7 +319,8 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
       }
     }
 
-    const currentIndex = statusOrder.indexOf(currentStatus);
+    const effectiveStatus = currentStatus === DeviceStatus.PENDING ? DeviceStatus.REPAIRING : currentStatus;
+    const currentIndex = statusOrder.indexOf(effectiveStatus);
     const stepIndex = statusOrder.indexOf(stepStatus);
 
     if (stepIndex < 0) return 'inactive';
@@ -272,6 +331,17 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
 
   return (
     <div className="w-full max-w-4xl mx-auto px-4 py-8" dir="rtl">
+      {onBackToLogin && (
+        <div className="flex justify-end mb-4">
+          <button
+            type="button"
+            onClick={onBackToLogin}
+            className="text-xs font-sans font-bold px-3.5 py-2 rounded-xl bg-white border border-gray-200 text-gray-700 hover:bg-gray-50 transition-colors cursor-pointer"
+          >
+            دخول الموظفين
+          </button>
+        </div>
+      )}
       
       {/* Banner/Header */}
       <div className="text-center mb-10">
@@ -364,7 +434,7 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
                 <span className="text-teal-100 text-xs font-mono tracking-widest uppercase">رقم طلب الصيانة</span>
                 <h2 className="text-2xl md:text-3xl font-mono font-extrabold mt-1">{order.id}</h2>
                 <p className="text-emerald-100 text-sm mt-1 font-sans">
-                  تاريخ التسجيل: {new Date(order.createdAt).toLocaleDateString('ar-SA')}
+                  تاريخ التسجيل: {formatSafeDate(order.createdAt)}
                 </p>
               </div>
               
@@ -403,7 +473,7 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
                         order.status === 'unrepairable' ? 80 : 
                         order.status === 'received' ? 0 : 
                         order.status === 'diagnosing' ? 20 : 
-                        order.status === 'repairing' ? 40 : 
+                        (order.status === 'repairing' || order.status === 'pending') ? 40 : 
                         order.status === 'ready' ? 60 : 
                         order.status === 'delivered' ? 80 : 0
                       }%`,
@@ -493,31 +563,52 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
                         موعد التسليم المتوقع:
                       </span>
                       <span className="text-gray-800 font-semibold">
-                        {order.expectedDeliveryDate && !isNaN(new Date(order.expectedDeliveryDate).getTime()) ? new Date(order.expectedDeliveryDate).toLocaleDateString('ar-SA') : (order.expectedDeliveryDate || 'غير محدد')}
+                        {formatSafeDate(order.expectedDeliveryDate)}
                       </span>
                     </div>
-                    <div className="flex justify-between items-center text-sm font-sans">
-                      <span className="text-gray-400 flex items-center gap-1">
-                        <CreditCard className="w-4 h-4 text-gray-400" />
-                        التكلفة التقديرية:
-                      </span>
-                      <span className="text-gray-800 font-bold">{order.estimatedCost} {order.currency || currencyName}</span>
-                    </div>
-                    {order.actualCost !== undefined && (
-                      <div className="flex justify-between items-center text-sm font-sans border-t border-gray-100/50 pt-2 bg-emerald-50/30 px-2 py-1 rounded-lg">
-                        <span className="text-emerald-700 font-bold flex items-center gap-1">
-                          💰 التكلفة النهائية:
-                        </span>
-                        <span className="text-emerald-800 font-extrabold text-base">{order.actualCost} {order.currency || currencyName}</span>
-                      </div>
-                    )}
+                    {(() => {
+                      const fin = getOrderFinancials(order, currencyName);
+                      return (
+                        <>
+                          <div className="flex justify-between items-center text-sm font-sans">
+                            <span className="text-gray-400 flex items-center gap-1">
+                              <CreditCard className="w-4 h-4 text-gray-400" />
+                              التكلفة التقديرية:
+                            </span>
+                            <span className="text-gray-800 font-bold">{fin.estimatedCost} {fin.currency}</span>
+                          </div>
+                          {fin.extraCost > 0 && (
+                            <div className="flex justify-between items-center text-sm font-sans">
+                              <span className="text-amber-600 flex items-center gap-1">
+                                كلف إضافية{order.extraCostReason ? ` (${order.extraCostReason})` : ''}:
+                              </span>
+                              <span className="text-amber-700 font-bold">+{fin.extraCost} {fin.currency}</span>
+                            </div>
+                          )}
+                          {(order.actualCost !== undefined || fin.extraCost > 0) && (
+                            <div className="flex justify-between items-center text-sm font-sans border-t border-gray-100/50 pt-2 bg-emerald-50/30 px-2 py-1 rounded-lg">
+                              <span className="text-emerald-700 font-bold flex items-center gap-1">
+                                💰 التكلفة النهائية:
+                              </span>
+                              <span className="text-emerald-800 font-extrabold text-base">{fin.totalCost} {fin.currency}</span>
+                            </div>
+                          )}
+                          {fin.advancePayment > 0 && (
+                            <div className="flex justify-between items-center text-xs font-sans text-teal-700 pt-1">
+                              <span>الدفعة المقدمة (العربون): {fin.advancePayment} {fin.currency}</span>
+                              <span className="font-bold">المتبقي: {fin.remainingCost} {fin.currency}</span>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
                     <div className="flex justify-between items-center text-sm font-sans">
                       <span className="text-gray-400 flex items-center gap-1">
                         <Clock className="w-4 h-4 text-gray-400" />
                         آخر تحديث للحالة:
                       </span>
                       <span className="text-gray-500 text-xs">
-                        {new Date(order.updatedAt).toLocaleString('ar-SA')}
+                        {formatSafeDateTime(order.updatedAt)}
                       </span>
                     </div>
                   </div>
@@ -543,7 +634,7 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
                     </div>
                     <div className="flex justify-between">
                       <span className="text-emerald-700">تاريخ التسليم الفعلي:</span>
-                      <span className="font-semibold">{new Date(order.deliveryInfo.deliveryDate).toLocaleString('ar-SA')}</span>
+                      <span className="font-semibold">{formatSafeDateTime(order.deliveryInfo.deliveryDate)}</span>
                     </div>
                     {order.deliveryInfo.notes && (
                       <div className="col-span-1 md:col-span-2 mt-2 bg-white/60 p-3 rounded-xl border border-emerald-100/50 text-xs">
@@ -575,7 +666,7 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
                           ))}
                         </div>
                         <span className="text-[10px] text-gray-400 font-mono bg-white px-2 py-1 rounded border border-gray-100">
-                          {new Date(order.customerFeedback.timestamp).toLocaleDateString('ar-SA')}
+                          {formatSafeDate(order.customerFeedback.timestamp)}
                         </span>
                       </div>
                       {order.customerFeedback.comment && (
@@ -719,7 +810,7 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
                       </p>
 
                       <div className="flex justify-between items-center text-[10px] text-gray-400 font-sans border-t border-gray-100/60 pt-2 mt-auto">
-                        <span>تاريخ التسجيل: {new Date(devOrder.createdAt).toLocaleDateString('ar-SA')}</span>
+                        <span>تاريخ التسجيل: {formatSafeDate(devOrder.createdAt)}</span>
                         <span className="font-bold text-gray-700">التكلفة: {devOrder.actualCost !== undefined ? devOrder.actualCost : devOrder.estimatedCost} {devOrder.currency || currencyName}</span>
                       </div>
                     </div>
@@ -773,7 +864,7 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
                     </p>
 
                     <div className="flex justify-between items-center text-[10px] text-gray-400 font-sans border-t border-gray-100/60 pt-2 mt-auto">
-                      <span>تاريخ التسجيل: {new Date(histOrder.createdAt).toLocaleDateString('ar-SA')}</span>
+                      <span>تاريخ التسجيل: {formatSafeDate(histOrder.createdAt)}</span>
                       <span className="font-bold text-gray-700">التكلفة: {histOrder.actualCost !== undefined ? histOrder.actualCost : histOrder.estimatedCost} {histOrder.currency || currencyName}</span>
                     </div>
                   </div>
@@ -808,7 +899,7 @@ export const CustomerTrackingView: React.FC<CustomerTrackingViewProps> = ({
                       <div className="text-right sm:shrink-0 flex sm:flex-col items-center sm:items-end justify-between sm:justify-center border-t sm:border-t-0 border-gray-100/70 pt-2 sm:pt-0">
                         <span className="text-[10px] text-gray-400 font-sans">بواسطة: {history.updatedBy}</span>
                         <span className="text-[10px] text-gray-400 font-mono sm:mt-0.5">
-                          {new Date(history.timestamp).toLocaleString('ar-SA')}
+                          {formatSafeDateTime(history.timestamp)}
                         </span>
                       </div>
                     </div>

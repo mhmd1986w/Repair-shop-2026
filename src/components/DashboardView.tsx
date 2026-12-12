@@ -19,9 +19,10 @@ import {
   X,
   Plus
 } from 'lucide-react';
-import { getWhatsAppLink } from '../lib/notifications';
+import { getWhatsAppLink, getStatusArabicLabel } from '../lib/notifications';
 import { checkMicrophonePermission, requestMicrophonePermission } from '../utils/microphonePermissions';
 import { isScannedQrOrUrlPayload, resolveScannedOrderId } from '../utils/customerBarcode';
+import { showAppToast } from '../utils/appFeedback';
 
 interface DashboardViewProps {
   orders: MaintenanceOrder[];
@@ -200,13 +201,15 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   const handleVoiceSearch = async () => {
     const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      alert("عذراً، متصفحك أو جهازك الحالي لا يدعم ميزة التعرف على الصوت. يرجى استخدام متصفح يدعم هذه الخدمة مثل Google Chrome أو Safari.");
+      showAppToast("عذراً، متصفحك أو جهازك الحالي لا يدعم ميزة التعرف على الصوت. يرجى استخدام متصفح يدعم هذه الخدمة مثل Google Chrome أو Safari.", 'info');
       return;
     }
 
     if (isListening) {
       if (recognitionRef.current) {
-        try { recognitionRef.current.stop(); } catch (e) {}
+        const active = recognitionRef.current;
+        recognitionRef.current = null;
+        try { active.stop(); } catch (e) {}
       }
       setIsListening(false);
       return;
@@ -217,7 +220,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
       if (!permCheck.granted) {
         const reqRes = await requestMicrophonePermission();
         if (!reqRes.granted) {
-          alert(reqRes.error || "يرجى تفعيل صلاحية استخدام الميكروفون في المتصفح لتتمكن من تسجيل الصوت.");
+          showAppToast(reqRes.error || "يرجى تفعيل صلاحية استخدام الميكروفون في المتصفح لتتمكن من تسجيل الصوت.", 'error');
           return;
         }
       }
@@ -232,10 +235,12 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
       recognition.maxAlternatives = 1;
 
       recognition.onstart = () => {
+        if (recognitionRef.current !== recognition) return;
         setIsListening(true);
       };
 
       recognition.onresult = (event: any) => {
+        if (recognitionRef.current !== recognition) return;
         const transcript = event.results[0][0].transcript;
         if (transcript) {
           let cleanedText = transcript.trim();
@@ -247,6 +252,8 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
       };
 
       recognition.onerror = async (event: any) => {
+        if (recognitionRef.current !== recognition) return;
+        recognitionRef.current = null;
         if (event.error === 'no-speech' || event.error === 'aborted') {
           setIsListening(false);
           return;
@@ -255,15 +262,17 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
         if (event.error === 'not-allowed') {
           const reqRes = await requestMicrophonePermission();
           if (reqRes.granted) {
-            alert("تم تفعيل صلاحية المايكروفون بنجاح! اضغط على زر المايكروفون مرة أخرى للبحث بالصوت.");
+            showAppToast("تم تفعيل صلاحية المايكروفون بنجاح! اضغط على زر المايكروفون مرة أخرى للبحث بالصوت.", 'success');
           } else {
-            alert(reqRes.error || "يرجى تفعيل صلاحية استخدام الميكروفون في المتصفح لتتمكن من تسجيل الصوت.");
+            showAppToast(reqRes.error || "يرجى تفعيل صلاحية استخدام الميكروفون في المتصفح لتتمكن من تسجيل الصوت.", 'error');
           }
         }
         setIsListening(false);
       };
 
       recognition.onend = () => {
+        if (recognitionRef.current !== recognition) return;
+        recognitionRef.current = null;
         setIsListening(false);
       };
 
@@ -271,6 +280,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
       recognition.start();
     } catch (e) {
       console.warn("Failed to start speech recognition:", e);
+      recognitionRef.current = null;
       setIsListening(false);
     }
   };
@@ -452,7 +462,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
                         {item.id}
                       </span>
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded-lg bg-teal-100 text-teal-900">
-                        {item.status}
+                        {getStatusArabicLabel(item.status)}
                       </span>
                     </div>
 

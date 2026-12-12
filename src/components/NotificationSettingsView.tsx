@@ -1,6 +1,8 @@
-import React, { useState, useEffect, useMemo, useDeferredValue, Suspense, lazy, startTransition } from 'react';
+import React, { useState, useEffect, useMemo, useDeferredValue, useRef, Suspense, lazy, startTransition } from 'react';
 import { NotificationTemplate, NotificationLog, DeviceStatus, MaintenanceOrder, AppUser } from '../types';
 import { dbService, logoutUser } from '../lib/firebase';
+import { getOrderFinancials, getWhatsAppLink } from '../lib/notifications';
+import { showAppToast } from '../utils/appFeedback';
 import { COUNTRIES_LIST } from '../utils/countries';
 import * as XLSX from 'xlsx';
 import { saveFileToDevice, excelWorkbookToBlob } from '../utils/fileSaver';
@@ -156,6 +158,27 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
   const confirmAction = (title: string, message: string, onConfirm: () => void, isDangerous = false) => {
     setConfirmDialog({ isOpen: true, title, message, onConfirm, isDangerous });
   };
+
+  const scanIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const timerRefs = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+  const scheduleTimer = (fn: () => void, ms: number) => {
+    const id = setTimeout(() => {
+      timerRefs.current = timerRefs.current.filter((t) => t !== id);
+      fn();
+    }, ms);
+    timerRefs.current.push(id);
+    return id;
+  };
+  useEffect(() => {
+    return () => {
+      if (scanIntervalRef.current) {
+        clearInterval(scanIntervalRef.current);
+        scanIntervalRef.current = null;
+      }
+      timerRefs.current.forEach((t) => clearTimeout(t));
+      timerRefs.current = [];
+    };
+  }, []);
 
 
 
@@ -448,7 +471,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
     
     setShowUserForm(false);
     setEditingUser(null);
-    alert('✓ تم حفظ بيانات المستخدم وصلاحياته بنجاح!');
+    showAppToast('✓ تم حفظ بيانات المستخدم وصلاحياته بنجاح!', 'success');
   };
 
   const handleDeleteUser = (userId: string) => {
@@ -456,7 +479,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
     if (!userToDelete) return;
 
     if (userToDelete.id === 'u1') {
-      alert('⚠️ لا يمكن حذف حساب المدير العام الرئيسي للنظام!');
+      showAppToast('⚠️ لا يمكن حذف حساب المدير العام الرئيسي للنظام!', 'error');
       return;
     }
 
@@ -466,19 +489,24 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       try {
         const sessionUser = JSON.parse(sessionUserJson);
         if (sessionUser?.id === userId) {
-          alert('⚠️ لا يمكنك حذف حسابك الشخصي أثناء تسجيل الدخول منه!');
+          showAppToast('⚠️ لا يمكنك حذف حسابك الشخصي أثناء تسجيل الدخول منه!', 'error');
           return;
         }
       } catch (_) {}
     }
 
-    if (window.confirm(`هل أنت متأكد من رغبتك في حذف حساب الموظف "${userToDelete.displayName}" وصلاحياته نهائياً؟`)) {
-      const updatedUsers = usersList.filter(u => u.id !== userId);
-      setUsersList(updatedUsers);
-      localStorage.setItem('appUsersList', JSON.stringify(updatedUsers));
-      window.dispatchEvent(new Event('storage'));
-      alert('✓ تم حذف الموظف بنجاح!');
-    }
+    confirmAction(
+      'حذف حساب موظف',
+      `هل أنت متأكد من رغبتك في حذف حساب الموظف "${userToDelete.displayName}" وصلاحياته نهائياً؟`,
+      () => {
+        const updatedUsers = usersList.filter(u => u.id !== userId);
+        setUsersList(updatedUsers);
+        localStorage.setItem('appUsersList', JSON.stringify(updatedUsers));
+        window.dispatchEvent(new Event('storage'));
+        showAppToast('✓ تم حذف الموظف بنجاح!', 'success');
+      },
+      true
+    );
   };
 
   // Logo upload and camera capture states
@@ -519,7 +547,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       setShowCamera(true);
     } catch (err) {
       console.error("Failed to open camera:", err);
-      alert("تعذر فتح الكاميرا. يرجى التحقق من صلاحيات الكاميرا في متصفحك أو في إعدادات النظام.");
+      showAppToast("تعذر فتح الكاميرا. يرجى التحقق من صلاحيات الكاميرا في متصفحك أو في إعدادات النظام.", 'error');
     }
   };
 
@@ -863,10 +891,10 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       setShowAddCustomerModal(false);
       setNewCustName('');
       setNewCustPhone('');
-      alert('✨ تم حفظ الزبون الجديد بنجاح في سجل الأسماء!');
+      showAppToast('✨ تم حفظ الزبون الجديد بنجاح في سجل الأسماء!', 'success');
     } catch (err: any) {
       console.error(err);
-      alert('فشل حفظ الزبون الجديد: ' + err.message);
+      showAppToast('فشل حفظ الزبون الجديد: ' + err.message, 'error');
     } finally {
       setIsSavingCustomer(false);
     }
@@ -921,7 +949,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       if (!phone) return;
       
       const isContactOnly = order.deviceType === 'جهة اتصال';
-      const cost = isContactOnly ? 0 : (Number(order.estimatedCost) || 0);
+      const cost = isContactOnly ? 0 : getOrderFinancials(order).totalCost;
       const isActive = !isContactOnly && (order.status !== DeviceStatus.DELIVERED && order.status !== DeviceStatus.UNREPAIRABLE);
       const isCompleted = !isContactOnly && (order.status === DeviceStatus.READY);
 
@@ -1696,7 +1724,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       const SETTINGS_KEYS = [
         'centerName', 'engineerName', 'centerMobile', 'centerEmail', 'currencyName',
         'countryName', 'countryDialCode', 'centerLogo', 'barcodePrefix', 'barcodeStartNum',
-        'barcodeDigits', 'barcodeSuffix', 'appLoginUsername', 'appLoginPassword', 'isAppLoginEnabled',
+        'barcodeDigits', 'barcodeSuffix', 'isAppLoginEnabled',
         'rcptCenterNameText', 'rcptTermsText', 'rcptZoom', 'rcptBarcodeHeight', 'rcptBarcodeWidth',
         'rcptShowQR', 'rcptSize', 'rcptFontFamily', 'rcptFontSize', 'rcptAlign', 'rcptVerticalAlign',
         'rcptLineHeight', 'rcptFontWeight', 'receipt_layout_config',
@@ -1729,7 +1757,10 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       };
 
       const templates = safeParseJSON('db_templates', []);
-      const users = safeParseJSON('appUsersList', []);
+      const rawUsers = safeParseJSON('appUsersList', []);
+      const users = Array.isArray(rawUsers)
+        ? rawUsers.map(({ password: _pw, ...rest }: any) => rest)
+        : [];
       const printers = safeParseJSON('maintenance_printers', []);
 
       const settingsBackup = {
@@ -2237,6 +2268,11 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
       'اكتمل مسح الشبكة بنجاح! تم العثور على طابعتين جاهزتين للإضافة.',
     ];
 
+    if (scanIntervalRef.current) {
+      clearInterval(scanIntervalRef.current);
+      scanIntervalRef.current = null;
+    }
+
     let currentStep = 0;
     const interval = setInterval(() => {
       currentStep++;
@@ -2283,9 +2319,13 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
 
       if (currentStep >= messages.length) {
         clearInterval(interval);
+        if (scanIntervalRef.current === interval) {
+          scanIntervalRef.current = null;
+        }
         setIsScanning(false);
       }
     }, 1200);
+    scanIntervalRef.current = interval;
   };
 
   // Real Web Bluetooth Hardware Printer Discovery
@@ -2403,7 +2443,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
     setTestingPrinterId(printer.id);
     setTestResult(null);
 
-    setTimeout(() => {
+    scheduleTimer(() => {
       if (printer.type === 'browser') {
         setTestResult({
           id: printer.id,
@@ -2453,7 +2493,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
   const handleSave = (id: string) => {
     onSaveTemplate(id, smsContent, whatsappContent);
     setSaveSuccess(true);
-    setTimeout(() => {
+    scheduleTimer(() => {
       setSaveSuccess(false);
       setEditingTemplateId(null);
     }, 1500);
@@ -2553,7 +2593,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
     }
 
     setShowSaveToast(true);
-    setTimeout(() => {
+    scheduleTimer(() => {
       setShowSaveToast(false);
     }, 4000);
     window.dispatchEvent(new Event('storage'));
@@ -3121,7 +3161,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
                             </a>
                             
                             <a
-                              href={`https://wa.me/${customer.phone.replace(/[\s+]/g, '')}`}
+                              href={getWhatsAppLink(customer.phone, '')}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-lg transition-colors font-bold text-[10px] flex items-center gap-1"
@@ -3145,7 +3185,7 @@ export const NotificationSettingsView: React.FC<NotificationSettingsViewProps> =
                                     document.body.removeChild(ta);
                                   }
                                 } catch (_) {}
-                                alert('تم نسخ رقم الهاتف بنجاح!');
+                                showAppToast('تم نسخ رقم الهاتف بنجاح!', 'success');
                               }}
                               className="p-1.5 hover:bg-gray-100 rounded-lg transition-colors text-gray-400 hover:text-gray-600"
                               title="نسخ رقم الهاتف"

@@ -1,13 +1,119 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
-    // السماح للمستخدم بالوصول فقط إلى وثيقته ومجلداته وبياناته التي تطابق الـ UID الخاص به
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidDocId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 200;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function isValidUserRoot(data, userId) {
+      return data is map
+        && data.keys().size() <= 32
+        && (!('userId' in data) || (data.userId is string && data.userId == userId))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 254))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 200))
+        && (!('role' in data) || (data.role is string && data.role in ['admin', 'engineer', 'viewer']));
+    }
+
+    function isValidOrder(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'customerName', 'status'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 200
+        && data.customerName is string && data.customerName.size() <= 300
+        && data.status is string && data.status.size() >= 1 && data.status.size() <= 64
+        && (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 80))
+        && (!('deviceType' in data) || (data.deviceType is string && data.deviceType.size() <= 120))
+        && (!('brandModel' in data) || (data.brandModel is string && data.brandModel.size() <= 200))
+        && (!('faultDescription' in data) || (data.faultDescription is string && data.faultDescription.size() <= 5000))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 5000));
+    }
+
+    function isValidCustomer(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'name', 'customerBarcode'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 200
+        && data.name is string && data.name.size() <= 300
+        && data.customerBarcode is string && data.customerBarcode.size() >= 1 && data.customerBarcode.size() <= 100
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 80))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 5000));
+    }
+
+    function isValidNotificationLog(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'orderId', 'type', 'content'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 200
+        && data.orderId is string && data.orderId.size() <= 200
+        && data.type is string && data.type.size() >= 1 && data.type.size() <= 40
+        && data.content is string && data.content.size() <= 20000;
+    }
+
+    function isValidAppSetting(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'settings'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.settings is map;
+    }
+
+    function isValidProfileDoc(data) {
+      return data is map && data.keys().size() <= 32;
+    }
+
     match /users/{userId} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
-      
-      match /{document=**} {
-        allow read, write: if request.auth != null && request.auth.uid == userId;
+      allow get: if isOwner(userId) && isValidDocId(userId);
+      allow list: if false;
+      allow create, update: if isOwner(userId) && isValidDocId(userId) && isValidUserRoot(incoming(), userId);
+      allow delete: if isOwner(userId) && isValidDocId(userId);
+
+      match /orders/{orderId} {
+        allow get: if isOwner(userId) && isValidDocId(orderId);
+        allow list: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidDocId(orderId) && isValidOrder(incoming());
+        allow delete: if isOwner(userId) && isValidDocId(orderId);
+      }
+
+      match /customers/{customerId} {
+        allow get: if isOwner(userId) && isValidDocId(customerId);
+        allow list: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidDocId(customerId) && isValidCustomer(incoming());
+        allow delete: if isOwner(userId) && isValidDocId(customerId);
+      }
+
+      match /notification_logs/{logId} {
+        allow get: if isOwner(userId) && isValidDocId(logId);
+        allow list: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidDocId(logId) && isValidNotificationLog(incoming());
+        allow delete: if isOwner(userId) && isValidDocId(logId);
+      }
+
+      match /app_settings/{settingId} {
+        allow get: if isOwner(userId) && isValidDocId(settingId);
+        allow list: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidDocId(settingId) && isValidAppSetting(incoming());
+        allow delete: if isOwner(userId) && isValidDocId(settingId);
+      }
+
+      match /profile/{profileId} {
+        allow get: if isOwner(userId) && isValidDocId(profileId);
+        allow list: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidDocId(profileId) && isValidProfileDoc(incoming());
+        allow delete: if isOwner(userId) && isValidDocId(profileId);
       }
     }
   }

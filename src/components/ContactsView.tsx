@@ -41,12 +41,14 @@ import {
   isUnclearContactName,
   repairGarbledContactName,
 } from '../utils/vcfParser';
+import { requestAppConfirm, showAppToast } from '../utils/appFeedback';
 
 interface ContactsViewProps {
   customers?: CustomerProfile[];
   orders: MaintenanceOrder[];
   onSaveOrder?: (order: MaintenanceOrder) => Promise<void>;
   onDeleteOrder?: (id: string) => Promise<void>;
+  onDeleteOrdersBatch?: (ids: string[]) => Promise<void>;
   onSaveCustomer?: (customer: CustomerProfile) => Promise<void>;
   onDeleteCustomer?: (customerId: string) => Promise<void>;
   onScanClick?: () => void;
@@ -242,6 +244,7 @@ export const ContactsView: React.FC<ContactsViewProps> = React.memo(({
   orders,
   onSaveOrder,
   onDeleteOrder,
+  onDeleteOrdersBatch,
   onSaveCustomer,
   onDeleteCustomer,
   onScanClick,
@@ -254,6 +257,7 @@ export const ContactsView: React.FC<ContactsViewProps> = React.memo(({
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showClearChoiceModal, setShowClearChoiceModal] = useState(false);
 
   useEffect(() => {
     if (initialSearchTerm) {
@@ -488,7 +492,7 @@ export const ContactsView: React.FC<ContactsViewProps> = React.memo(({
       <html dir="rtl" lang="ar">
         <head>
           <meta charset="utf-8" />
-          <title>بطاقة QR الزبون - ${cust.name}</title>
+          <title>بطاقة QR الزبون - ${escapeHtml(cust.name)}</title>
           <style>
             @page { size: 38mm 25mm; margin: 0 !important; }
             * { box-sizing: border-box !important; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
@@ -607,6 +611,7 @@ export const ContactsView: React.FC<ContactsViewProps> = React.memo(({
       setShowAddModal(false);
       setNewName('');
       setNewPhone('');
+      setNewBarcode('');
       setNewNotes('');
       setAddError('');
     } catch {
@@ -615,24 +620,32 @@ export const ContactsView: React.FC<ContactsViewProps> = React.memo(({
   };
 
   const handleDeleteCustomerClick = useCallback(async (cust: MergedCustomerItem) => {
-    const confirmDelete = window.confirm(
-      `هل أنت متأكد من مسح العميل ${cust.name} (${cust.phone || 'بدون هاتف'}) وكافة السجلات التابعة له نهائياً؟`
-    );
+    const confirmDelete = await requestAppConfirm({
+      title: 'حذف ملف الزبون',
+      message: `هل أنت متأكد من مسح العميل ${cust.name} (${cust.phone || 'بدون هاتف'}) وكافة السجلات التابعة له نهائياً؟`,
+      confirmText: 'حذف نهائياً',
+      dangerous: true,
+    });
     if (!confirmDelete) return;
 
     try {
       if (cust.profile && onDeleteCustomer) {
         await onDeleteCustomer(cust.profile.id);
       }
-      if (onDeleteOrder) {
-        for (const order of cust.orders) {
-          await onDeleteOrder(order.id);
+      if (cust.orders.length > 0) {
+        if (onDeleteOrdersBatch) {
+          await onDeleteOrdersBatch(cust.orders.map((o) => o.id));
+        } else if (onDeleteOrder) {
+          for (const order of cust.orders) {
+            await onDeleteOrder(order.id);
+          }
         }
       }
+      showAppToast('تم حذف سجل العميل بنجاح.', 'success');
     } catch {
-      alert('حدث خطأ أثناء مسح بيانات العميل');
+      showAppToast('حدث خطأ أثناء مسح بيانات العميل', 'error');
     }
-  }, [onDeleteCustomer, onDeleteOrder]);
+  }, [onDeleteCustomer, onDeleteOrder, onDeleteOrdersBatch]);
 
   return (
     <div className="space-y-6" dir="rtl">
@@ -724,25 +737,7 @@ export const ContactsView: React.FC<ContactsViewProps> = React.memo(({
           {onClearNames && (!currentUser || currentUser.permissions.delete_orders) && (
             <button
               type="button"
-              onClick={() => {
-                const wantsToClearAll = window.confirm(
-                  'هل تريد مسح كافة العملاء بما في ذلك طلبات الصيانة نهائياً من النظام؟\n\n- اضغط "موافق" (OK) لمسح الجميع (تفريغ كامل).\n- اضغط "إلغاء" (Cancel) لمسح جهات الاتصال المستوردة فقط.'
-                );
-
-                if (wantsToClearAll) {
-                  if (
-                    window.confirm(
-                      'تحذير نهائي: سيتم مسح كافة العملاء وطلبات الصيانة بشكل لا يمكن التراجع عنه. هل أنت متأكد؟'
-                    )
-                  ) {
-                    onClearNames(true);
-                  }
-                } else {
-                  if (window.confirm('هل أنت متأكد من مسح جهات الاتصال المستوردة فقط؟')) {
-                    onClearNames(false);
-                  }
-                }
-              }}
+              onClick={() => setShowClearChoiceModal(true)}
               className="bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-100 p-2.5 rounded-xl transition-all shrink-0 flex items-center justify-center gap-1 cursor-pointer"
               title="تفريغ كل جهات الاتصال"
             >
@@ -793,7 +788,11 @@ export const ContactsView: React.FC<ContactsViewProps> = React.memo(({
       {showAddModal && (
         <div
           className="fixed inset-0 z-50 flex items-start pt-2 sm:pt-4 overflow-y-auto justify-center p-2 bg-black/40 backdrop-blur-xs"
-          onClick={() => setShowAddModal(false)}
+          onClick={() => {
+            setShowAddModal(false);
+            setNewBarcode('');
+            setAddError('');
+          }}
         >
           <div
             className="bg-white rounded-3xl w-full max-w-sm overflow-hidden mb-4 border border-gray-200 shadow-2xl animate-in slide-in-from-top-2 duration-150"
@@ -805,7 +804,11 @@ export const ContactsView: React.FC<ContactsViewProps> = React.memo(({
               </h3>
               <button
                 type="button"
-                onClick={() => setShowAddModal(false)}
+                onClick={() => {
+                  setShowAddModal(false);
+                  setNewBarcode('');
+                  setAddError('');
+                }}
                 className="text-gray-400 hover:text-gray-600 transition-colors cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -860,6 +863,85 @@ export const ContactsView: React.FC<ContactsViewProps> = React.memo(({
                 className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-sans font-bold transition-all shadow-md mt-2 cursor-pointer"
               >
                 حفظ الزبون
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Clear Choice Modal */}
+      {showClearChoiceModal && onClearNames && (
+        <div
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
+          dir="rtl"
+          onClick={() => setShowClearChoiceModal(false)}
+        >
+          <div
+            className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-gray-100 space-y-4 text-right"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <div className="flex items-center gap-2 text-rose-600">
+                <AlertTriangle className="w-5 h-5" />
+                <h3 className="font-sans font-extrabold text-base text-gray-900">تحديد نطاق مسح الأسماء والعملاء</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowClearChoiceModal(false)}
+                className="text-gray-400 hover:text-gray-600 p-1 rounded-full hover:bg-gray-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-gray-600 font-sans leading-relaxed">
+              اختر ما ترغب في مسحه من سجل الزبائن:
+            </p>
+
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                onClick={async () => {
+                  setShowClearChoiceModal(false);
+                  const confirmed = await requestAppConfirm({
+                    title: 'مسح جهات الاتصال المستوردة فقط',
+                    message: 'سيتم حذف جهات الاتصال المستوردة فقط مع الإبقاء على عملاء طلبات الصيانة. هل تريد المتابعة؟',
+                    confirmText: 'مسح المستوردة فقط',
+                    dangerous: true,
+                  });
+                  if (confirmed) {
+                    onClearNames(false);
+                  }
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-xs font-sans font-bold text-right transition-colors cursor-pointer"
+              >
+                مسح جهات الاتصال المستوردة فقط (الإبقاء على طلبات الصيانة)
+              </button>
+
+              <button
+                type="button"
+                onClick={async () => {
+                  setShowClearChoiceModal(false);
+                  const confirmed = await requestAppConfirm({
+                    title: 'تفريغ شامل للعملاء والطلبات',
+                    message: 'تحذير نهائي: سيتم مسح كافة العملاء وطلبات الصيانة بشكل لا يمكن التراجع عنه. هل أنت متأكد؟',
+                    confirmText: 'مسح الجميع نهائياً',
+                    dangerous: true,
+                  });
+                  if (confirmed) {
+                    onClearNames(true);
+                  }
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-sans font-bold text-right transition-colors cursor-pointer"
+              >
+                مسح كافة العملاء وطلبات الصيانة نهائياً
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowClearChoiceModal(false)}
+                className="w-full py-2.5 px-4 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-sans font-bold text-center transition-colors cursor-pointer"
+              >
+                إلغاء
               </button>
             </div>
           </div>

@@ -7,6 +7,59 @@ import { saveFileToDeviceSync, excelWorkbookToBlobAndDataUrl, SaveFileResult } f
 import { AllFilesPermissionStatus, checkAllFilesAccessPermission, requestAllFilesAccessPermission } from '../utils/storagePermissions';
 import { BackupExportResultView } from './BackupExportResultView';
 
+const PROTECTED_SESSION_KEYS = new Set([
+  'isAppAuthenticated',
+  'appCurrentUser',
+  'appUsersList',
+  'app_registered_accounts',
+  'lastLoginEmail',
+  'techno_device_uid',
+  'appLoginUsername',
+  'appLoginPassword',
+]);
+
+const normalizeImportedOrderRow = (raw: any, index: number, isContact: boolean) => {
+  if (!raw || typeof raw !== 'object') return null;
+  const rawId = raw.id ?? raw['رقم الطلب'] ?? raw['المعرف'];
+  const rawName = raw.customerName ?? raw['العميل'] ?? raw['اسم العميل'] ?? raw['الاسم'] ?? '';
+  const rawPhone = raw.customerPhone ?? raw['الهاتف'] ?? raw['رقم الهاتف'] ?? '';
+
+  if (
+    String(rawId || '').trim() === 'لا توجد طلبات' ||
+    String(rawName || '').trim() === 'لا توجد أسماء'
+  ) {
+    return null;
+  }
+
+  const now = Date.now();
+  const id = String(
+    rawId || `${isContact ? 'CNT' : 'ORD'}-${now}-${index}-${Math.random().toString(36).slice(2, 6)}`
+  ).trim();
+  if (!id) return null;
+
+  const customerName = String(rawName || '').trim();
+  const customerPhone = String(rawPhone || '').trim();
+  if (!raw.id && !customerName && !customerPhone) return null;
+
+  return {
+    ...raw,
+    id,
+    customerName: customerName || customerPhone || 'بدون اسم',
+    customerPhone,
+    deviceType: String(raw.deviceType ?? raw['نوع الجهاز'] ?? (isContact ? 'جهة اتصال' : 'أخرى')),
+    brandModel: String(raw.brandModel ?? raw['الماركة والموديل'] ?? (isContact ? 'مستورد من النسخة الاحتياطية' : '')),
+    serialNumber: String(raw.serialNumber ?? raw['الرقم التسلسلي'] ?? ''),
+    faultDescription: String(raw.faultDescription ?? raw['وصف العطل'] ?? (isContact ? 'جهة اتصال مستوردة' : '')),
+    estimatedCost: Number(raw.estimatedCost ?? raw['التكلفة المتوقعة']) || 0,
+    status: String(raw.status ?? raw['الحالة'] ?? 'received'),
+    createdAt: Number(raw.createdAt) || now + index,
+    updatedAt: Number(raw.updatedAt) || now + index,
+    statusHistory: Array.isArray(raw.statusHistory) ? raw.statusHistory : [],
+    ...(Array.isArray(raw.photos) ? { photos: raw.photos } : {}),
+    ...(Array.isArray(raw.customVariables) ? { customVariables: raw.customVariables } : {}),
+  };
+};
+
 interface BackupModalProps {
   onClose: () => void;
   onSuccess: () => void;
@@ -70,7 +123,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({ onClose, onSuccess }) 
         const settings: any = {};
         for (let i = 0; i < localStorage.length; i++) {
           const key = localStorage.key(i);
-          if (key && !key.startsWith('db_') && key !== 'centerName' && key !== 'centerMobile' && key !== 'notification_templates') {
+          if (key && !key.startsWith('db_') && !PROTECTED_SESSION_KEYS.has(key) && key !== 'centerName' && key !== 'centerMobile' && key !== 'notification_templates') {
             settings[key] = localStorage.getItem(key);
           }
         }
@@ -260,47 +313,84 @@ export const BackupModal: React.FC<BackupModalProps> = ({ onClose, onSuccess }) 
           }
         }
         
-        // Apply imported data based on selections
-        if (selSettings && importedData.settings) {
+        // Apply imported data based on selections (protect auth/session & internal db keys)
+        if (selSettings && importedData.settings && typeof importedData.settings === 'object') {
           Object.entries(importedData.settings).forEach(([k, v]) => {
-            localStorage.setItem(k, v as string);
+            if (
+              k &&
+              !PROTECTED_SESSION_KEYS.has(k) &&
+              !k.startsWith('db_') &&
+              v !== undefined &&
+              v !== null
+            ) {
+              localStorage.setItem(k, String(v));
+            }
           });
         }
-        
+
         if (selCenterInfo && importedData.centerInfo) {
-          if (importedData.centerInfo.centerName) localStorage.setItem('centerName', importedData.centerInfo.centerName);
-          if (importedData.centerInfo.centerMobile) localStorage.setItem('centerMobile', importedData.centerInfo.centerMobile);
+          if (importedData.centerInfo.centerName) localStorage.setItem('centerName', String(importedData.centerInfo.centerName));
+          if (importedData.centerInfo.centerMobile) localStorage.setItem('centerMobile', String(importedData.centerInfo.centerMobile));
         }
-        
+
         const allOrders = await dbService.getOrders();
         let updatedOrders = [...allOrders];
-        
-        if (selContacts && importedData.contacts) {
-          const newContacts = importedData.contacts;
+        let ordersChanged = false;
+
+        if (selContacts && Array.isArray(importedData.contacts)) {
+          const newContacts = importedData.contacts
+            .map((row: any, idx: number) => normalizeImportedOrderRow(row, idx, true))
+            .filter((o: any): o is NonNullable<typeof o> => Boolean(o));
           updatedOrders = [...updatedOrders.filter(o => !isContactOrder(o)), ...newContacts];
+          ordersChanged = true;
         }
-        
-        if (selOrders && importedData.orders) {
-          const newOrders = importedData.orders;
+
+        if (selOrders && Array.isArray(importedData.orders)) {
+          const newOrders = importedData.orders
+            .map((row: any, idx: number) => normalizeImportedOrderRow(row, idx, false))
+            .filter((o: any): o is NonNullable<typeof o> => Boolean(o));
           updatedOrders = [...updatedOrders.filter(o => isContactOrder(o)), ...newOrders];
+          ordersChanged = true;
         }
-        
-        if ((selContacts && importedData.contacts) || (selOrders && importedData.orders)) {
-           LocalStorageDB.setCollection('orders', updatedOrders);
-           await Promise.all(updatedOrders.map(o => dbService.saveOrder(o)));
+
+        if (ordersChanged) {
+          LocalStorageDB.setCollection('orders', updatedOrders);
+          if (updatedOrders.length > 0) {
+            await dbService.saveOrdersBatch(updatedOrders);
+          }
         }
-        
-        if (selTemplates && importedData.templates) {
+
+        if (selTemplates && Array.isArray(importedData.templates)) {
           const tplsJson = JSON.stringify(importedData.templates);
           localStorage.setItem('db_templates', tplsJson);
           localStorage.setItem('notification_templates', tplsJson);
         }
-        
-        if (selLogs && importedData.logs) {
-          LocalStorageDB.setCollection('notification_logs', importedData.logs);
-          await Promise.all(importedData.logs.map((l: any) => dbService.saveNotificationLog(l)));
+
+        if (selLogs && Array.isArray(importedData.logs)) {
+          const cleanLogs = importedData.logs
+            .filter((l: any) => l && typeof l === 'object')
+            .map((l: any, idx: number) => ({
+              ...l,
+              id: String(l.id || `LOG-${Date.now()}-${idx}`),
+              orderId: String(l.orderId || 'unknown'),
+              customerName: String(l.customerName || ''),
+              customerPhone: String(l.customerPhone || ''),
+              type: String(l.type || 'WhatsApp'),
+              content: String(l.content || ''),
+              status: String(l.status || 'sent'),
+              timestamp: Number(l.timestamp) || Date.now() + idx,
+            }));
+          LocalStorageDB.setCollection('notification_logs', cleanLogs);
+          for (let i = 0; i < cleanLogs.length; i += 25) {
+            const chunk = cleanLogs.slice(i, i + 25);
+            await Promise.all(chunk.map((l: any) => dbService.saveNotificationLog(l)));
+          }
         }
-        
+
+        if (selSettings || selCenterInfo || selTemplates) {
+          await dbService.saveAppSettingsBackup();
+        }
+
         setExportNotice('تم الاستيراد بنجاح! جاري إعادة تحميل النظام...');
         setTimeout(() => window.location.reload(), 600);
         

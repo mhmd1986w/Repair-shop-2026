@@ -121,6 +121,10 @@
     "users/{userId}/app_settings/{settingId}": {
       "schema": "app_setting",
       "description": "Subcollection of application settings strictly isolated per user."
+    },
+    "users/{userId}/profile/{profileId}": {
+      "schema": "user_profile",
+      "description": "Subcollection of auxiliary user profile info documents strictly isolated per user."
     }
   }
 }

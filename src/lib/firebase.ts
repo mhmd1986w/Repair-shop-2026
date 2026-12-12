@@ -531,9 +531,30 @@ export async function logoutUser(): Promise<void> {
     sessionStorage.removeItem('appCurrentUser');
   }
   if (typeof localStorage !== 'undefined') {
-    localStorage.removeItem('isAppAuthenticated');
-    localStorage.removeItem('appCurrentUser');
-    localStorage.removeItem('db_app_settings_backup');
+    const activeKeysToClear = [
+      'isAppAuthenticated',
+      'appCurrentUser',
+      'db_app_settings_backup',
+      'centerName',
+      'centerLogo',
+      'centerMobile',
+      'centerEmail',
+      'engineerName',
+      'lastRegisteredCenterName',
+      'lastRegisteredCenterLogo',
+      'db_templates',
+      'notification_templates',
+      'maintenance_printers',
+      'appUsersList',
+      'currencyName',
+      'countryName',
+      'countryDialCode',
+      'countryCode',
+      'barcodePrefix',
+      'barcodeStartNum',
+      'websiteDomain',
+    ];
+    activeKeysToClear.forEach((k) => localStorage.removeItem(k));
   }
 }
 
@@ -758,6 +779,48 @@ export class LocalStorageDB {
     const filtered = list.filter(item => item.id !== docId);
     this.setCollection(collectionName, filtered);
   }
+
+  static getDeletedTombstones(collectionName: string): Set<string> {
+    const uid = getCurrentUserId();
+    const raw = localStorage.getItem(`db_${uid}_deleted_${collectionName}`);
+    const parsed = safeJsonParse<any>(raw, []);
+    return new Set(Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string' && id.length > 0) : []);
+  }
+
+  static addDeletedTombstones(collectionName: string, docIds: string[]) {
+    if (!docIds || docIds.length === 0) return;
+    const uid = getCurrentUserId();
+    const current = this.getDeletedTombstones(collectionName);
+    let changed = false;
+    docIds.forEach((id) => {
+      if (id && !current.has(id)) {
+        current.add(id);
+        changed = true;
+      }
+    });
+    if (changed) {
+      localStorage.setItem(`db_${uid}_deleted_${collectionName}`, JSON.stringify(Array.from(current)));
+    }
+  }
+
+  static removeDeletedTombstones(collectionName: string, docIds: string[]) {
+    if (!docIds || docIds.length === 0) return;
+    const uid = getCurrentUserId();
+    const current = this.getDeletedTombstones(collectionName);
+    let changed = false;
+    docIds.forEach((id) => {
+      if (id && current.delete(id)) {
+        changed = true;
+      }
+    });
+    if (changed) {
+      if (current.size === 0) {
+        localStorage.removeItem(`db_${uid}_deleted_${collectionName}`);
+      } else {
+        localStorage.setItem(`db_${uid}_deleted_${collectionName}`, JSON.stringify(Array.from(current)));
+      }
+    }
+  }
 }
 
 // unified data access layer to seamlessly switch between Firestore and LocalStorage
@@ -788,6 +851,7 @@ export const dbService = {
 
   async saveCustomer(customer: any): Promise<void> {
     const cleanCustomer = JSON.parse(JSON.stringify(customer));
+    LocalStorageDB.removeDeletedTombstones('customers', [customer.id]);
     LocalStorageDB.setDoc('customers', customer.id, cleanCustomer);
 
     if (canUseFirestore()) {
@@ -808,11 +872,14 @@ export const dbService = {
 
   async saveCustomersBatch(customers: any[]): Promise<void> {
     if (!customers || customers.length === 0) return;
+    const savedIds: string[] = [];
     customers.forEach((cust) => {
       if (!cust?.id) return;
+      savedIds.push(cust.id);
       const cleanCust = JSON.parse(JSON.stringify(cust));
       LocalStorageDB.setDoc('customers', cust.id, cleanCust);
     });
+    LocalStorageDB.removeDeletedTombstones('customers', savedIds);
 
     if (canUseFirestore()) {
       try {
@@ -836,6 +903,7 @@ export const dbService = {
   },
 
   async deleteCustomer(customerId: string): Promise<void> {
+    LocalStorageDB.addDeletedTombstones('customers', [customerId]);
     LocalStorageDB.deleteDoc('customers', customerId);
     if (canUseFirestore()) {
       try {
@@ -843,6 +911,7 @@ export const dbService = {
           deleteDoc(getUserCustomerDoc(customerId)),
           new Promise<void>((_, reject) => setTimeout(() => reject(new Error('timeout')), 1500))
         ]);
+        LocalStorageDB.removeDeletedTombstones('customers', [customerId]);
       } catch (err: any) {
         if (err?.code === 'permission-denied' || String(err?.message).includes('Missing or insufficient permissions')) {
           try { handleFirestoreError(err, OperationType.DELETE, `users/${getCurrentUserId()}/customers/${customerId}`); } catch (_) {}
@@ -855,7 +924,9 @@ export const dbService = {
 
   async clearAllCustomers(customers: any[]): Promise<void> {
     const currentCustomers = LocalStorageDB.getCollection('customers');
-    const idsToDelete = new Set(customers.map((c) => c.id));
+    const deletedIds = customers.map((c) => c.id).filter(Boolean);
+    const idsToDelete = new Set(deletedIds);
+    LocalStorageDB.addDeletedTombstones('customers', deletedIds);
     LocalStorageDB.setCollection('customers', currentCustomers.filter((c: any) => !idsToDelete.has(c.id)));
 
     if (canUseFirestore()) {
@@ -866,6 +937,7 @@ export const dbService = {
           chunk.forEach((c) => batch.delete(getUserCustomerDoc(c.id)));
           await batch.commit();
         }
+        LocalStorageDB.removeDeletedTombstones('customers', deletedIds);
       } catch (err: any) {
         if (err?.code === 'permission-denied' || String(err?.message).includes('Missing or insufficient permissions')) {
           try { handleFirestoreError(err, OperationType.DELETE, `users/${getCurrentUserId()}/customers`); } catch (_) {}
@@ -878,6 +950,7 @@ export const dbService = {
 
   async saveOrder(order: any): Promise<void> {
     const cleanOrder = JSON.parse(JSON.stringify(order)); // strip any undefined fields
+    LocalStorageDB.removeDeletedTombstones('orders', [order.id]);
     // Always write to LocalStorage first for instant UI response and local consistency
     LocalStorageDB.setDoc('orders', order.id, cleanOrder);
     
@@ -900,10 +973,13 @@ export const dbService = {
 
   async saveOrdersBatch(orders: any[]): Promise<void> {
     if (!orders || orders.length === 0) return;
+    const savedIds: string[] = [];
     orders.forEach((order) => {
       if (!order?.id) return;
+      savedIds.push(order.id);
       LocalStorageDB.setDoc('orders', order.id, JSON.parse(JSON.stringify(order)));
     });
+    LocalStorageDB.removeDeletedTombstones('orders', savedIds);
 
     if (canUseFirestore()) {
       try {
@@ -927,7 +1003,8 @@ export const dbService = {
   },
 
   async deleteOrder(orderId: string): Promise<void> {
-    // Immediate local update
+    // Immediate local update + tombstone to prevent resurrection on sync
+    LocalStorageDB.addDeletedTombstones('orders', [orderId]);
     LocalStorageDB.deleteDoc('orders', orderId);
     
     if (canUseFirestore()) {
@@ -937,6 +1014,7 @@ export const dbService = {
           deleteDoc(getUserOrderDoc(orderId)),
           new Promise<void>((_, reject) => setTimeout(() => reject(new Error('timeout')), 1500))
         ]);
+        LocalStorageDB.removeDeletedTombstones('orders', [orderId]);
       } catch (err: any) {
         if (err?.code === 'permission-denied' || String(err?.message).includes('Missing or insufficient permissions')) {
           try { handleFirestoreError(err, OperationType.DELETE, `users/${getCurrentUserId()}/orders/${orderId}`); } catch (_) {}
@@ -948,9 +1026,11 @@ export const dbService = {
   },
 
   async clearAllOrders(orders: any[]): Promise<void> {
-    // Immediate local update
+    // Immediate local update + tombstones
     const currentOrders = LocalStorageDB.getCollection('orders');
-    const idsToDelete = new Set(orders.map(o => o.id));
+    const deletedIds = orders.map(o => o.id).filter(Boolean);
+    const idsToDelete = new Set(deletedIds);
+    LocalStorageDB.addDeletedTombstones('orders', deletedIds);
     LocalStorageDB.setCollection('orders', currentOrders.filter((o: any) => !idsToDelete.has(o.id)));
     
     if (canUseFirestore()) {
@@ -963,6 +1043,7 @@ export const dbService = {
           });
           await batch.commit();
         }
+        LocalStorageDB.removeDeletedTombstones('orders', deletedIds);
       } catch (err: any) {
         if (err?.code === 'permission-denied' || String(err?.message).includes('Missing or insufficient permissions')) {
           try { handleFirestoreError(err, OperationType.DELETE, `users/${getCurrentUserId()}/orders`); } catch (_) {}
@@ -974,9 +1055,11 @@ export const dbService = {
   },
 
   async clearAllLogs(logs: any[]): Promise<void> {
-    // Immediate local update
+    // Immediate local update + tombstones
     const currentLogs = LocalStorageDB.getCollection('notification_logs');
-    const idsToDelete = new Set(logs.map(l => l.id));
+    const deletedIds = logs.map(l => l.id).filter(Boolean);
+    const idsToDelete = new Set(deletedIds);
+    LocalStorageDB.addDeletedTombstones('notification_logs', deletedIds);
     LocalStorageDB.setCollection('notification_logs', currentLogs.filter((l: any) => !idsToDelete.has(l.id)));
     
     if (canUseFirestore()) {
@@ -989,6 +1072,7 @@ export const dbService = {
           });
           await batch.commit();
         }
+        LocalStorageDB.removeDeletedTombstones('notification_logs', deletedIds);
       } catch (err: any) {
         if (err?.code === 'permission-denied' || String(err?.message).includes('Missing or insufficient permissions')) {
           try { handleFirestoreError(err, OperationType.DELETE, `users/${getCurrentUserId()}/notification_logs`); } catch (_) {}
@@ -1000,6 +1084,9 @@ export const dbService = {
   },
 
   async getOrderById(orderId: string): Promise<any | null> {
+    if (LocalStorageDB.getDeletedTombstones('orders').has(orderId)) {
+      return null;
+    }
     if (canUseFirestore()) {
       try {
         const docRef = getUserOrderDoc(orderId);
@@ -1042,6 +1129,7 @@ export const dbService = {
 
   async saveNotificationLog(log: any): Promise<void> {
     const cleanLog = JSON.parse(JSON.stringify(log));
+    LocalStorageDB.removeDeletedTombstones('notification_logs', [log.id]);
     LocalStorageDB.setDoc('notification_logs', log.id, cleanLog);
     
     if (canUseFirestore()) {
@@ -1061,6 +1149,7 @@ export const dbService = {
   },
 
   async deleteNotificationLog(logId: string): Promise<void> {
+    LocalStorageDB.addDeletedTombstones('notification_logs', [logId]);
     LocalStorageDB.deleteDoc('notification_logs', logId);
     
     if (canUseFirestore()) {
@@ -1069,6 +1158,7 @@ export const dbService = {
           deleteDoc(getUserLogDoc(logId)),
           new Promise<void>((_, reject) => setTimeout(() => reject(new Error('timeout')), 1500))
         ]);
+        LocalStorageDB.removeDeletedTombstones('notification_logs', [logId]);
       } catch (err: any) {
         if (err?.code === 'permission-denied' || String(err?.message).includes('Missing or insufficient permissions')) {
           try { handleFirestoreError(err, OperationType.DELETE, `users/${getCurrentUserId()}/notification_logs/${logId}`); } catch (_) {}
@@ -1080,17 +1170,22 @@ export const dbService = {
   },
 
   async syncData(): Promise<{ orders: any[], logs: any[], customers: any[] }> {
+    const getSanitizedLocal = async () => {
+      const [orders, logs, customers] = await Promise.all([
+        this.getOrders(),
+        this.getNotificationLogs(),
+        this.getCustomers(),
+      ]);
+      return { orders, logs, customers };
+    };
+
+    if (!canUseFirestore()) {
+      return getSanitizedLocal();
+    }
+
     const localOrders = LocalStorageDB.getCollection('orders');
     const localLogs = LocalStorageDB.getCollection('notification_logs');
     const localCustomers = LocalStorageDB.getCollection('customers');
-
-    if (!canUseFirestore()) {
-      return {
-        orders: localOrders,
-        logs: localLogs,
-        customers: localCustomers
-      };
-    }
 
     try {
       // 1. Sync orders with a safe non-throwing timeout helper from user-isolated subcollection
@@ -1101,24 +1196,44 @@ export const dbService = {
 
       if (!querySnapshotOrders) {
         console.warn("Firestore orders query timed out after 6s. Operating seamlessly on local storage.");
-        return {
-          orders: localOrders,
-          logs: localLogs,
-          customers: localCustomers
-        };
+        return getSanitizedLocal();
       }
 
       const remoteOrders: any[] = [];
       querySnapshotOrders.forEach((docSnap) => {
-        remoteOrders.push({ id: docSnap.id, ...docSnap.data() });
+        const data = docSnap.data() || {};
+        const recordId = typeof data.id === 'string' && data.id.trim() ? data.id : docSnap.id;
+        remoteOrders.push({ ...data, id: recordId, _docId: docSnap.id });
       });
+
+      const orderTombstones = LocalStorageDB.getDeletedTombstones('orders');
+      const remoteOrderDocByKey = new Map<string, string>();
+      remoteOrders.forEach((r) => {
+        if (r?.id) remoteOrderDocByKey.set(r.id, r._docId || sanitizeFirestoreDocId(r.id));
+        if (r?._docId) remoteOrderDocByKey.set(r._docId, r._docId);
+      });
+      const ordersToDeleteRemote: string[] = [];
+      const ordersAlreadyGone: string[] = [];
+      orderTombstones.forEach((id) => {
+        const sanitized = sanitizeFirestoreDocId(id);
+        if (remoteOrderDocByKey.has(id) || remoteOrderDocByKey.has(sanitized)) {
+          ordersToDeleteRemote.push(id);
+        } else {
+          ordersAlreadyGone.push(id);
+        }
+      });
+      if (ordersAlreadyGone.length > 0) {
+        LocalStorageDB.removeDeletedTombstones('orders', ordersAlreadyGone);
+      }
 
       const mergedOrdersMap = new Map<string, any>();
       const ordersToUploadMap = new Map<string, any>();
 
       remoteOrders.forEach((rawRemote) => {
         if (!rawRemote?.id) return;
-        const { record, changed } = sanitizeOrderNameRecord(rawRemote);
+        const { _docId, ...cleanRemote } = rawRemote;
+        if (orderTombstones.has(cleanRemote.id) || (_docId && orderTombstones.has(_docId))) return;
+        const { record, changed } = sanitizeOrderNameRecord(cleanRemote);
         mergedOrdersMap.set(record.id, record);
         if (changed) {
           ordersToUploadMap.set(record.id, record);
@@ -1127,7 +1242,7 @@ export const dbService = {
 
       // Collect local updates to upload (preferring clear/repaired names over garbled remote names)
       for (const rawLocalOrder of localOrders) {
-        if (!rawLocalOrder || !rawLocalOrder.id) continue;
+        if (!rawLocalOrder || !rawLocalOrder.id || orderTombstones.has(rawLocalOrder.id)) continue;
         const { record: localOrder, changed: localChanged } = sanitizeOrderNameRecord(rawLocalOrder);
         const remoteOrder = mergedOrdersMap.get(localOrder.id);
         if (!remoteOrder) {
@@ -1157,6 +1272,21 @@ export const dbService = {
         }
       }
       const ordersToUpload = Array.from(ordersToUploadMap.values());
+
+      // Flush pending remote order deletions from offline/timed-out tombstones
+      if (ordersToDeleteRemote.length > 0) {
+        try {
+          for (let i = 0; i < ordersToDeleteRemote.length; i += 400) {
+            const chunk = ordersToDeleteRemote.slice(i, i + 400);
+            const batch = writeBatch(db);
+            chunk.forEach((id) => batch.delete(getUserOrderDoc(id)));
+            await batch.commit();
+          }
+          LocalStorageDB.removeDeletedTombstones('orders', ordersToDeleteRemote);
+        } catch (e) {
+          console.warn("Notice: Deferred remote order deletions will retry on next sync:", e);
+        }
+      }
 
       // Batch upload local updates in efficient chunks to user-isolated collection
       if (ordersToUpload.length > 0) {
@@ -1193,15 +1323,39 @@ export const dbService = {
         if (querySnapshotCustomers) {
           const remoteCustomers: any[] = [];
           querySnapshotCustomers.forEach((docSnap) => {
-            remoteCustomers.push({ id: docSnap.id, ...docSnap.data() });
+            const data = docSnap.data() || {};
+            const recordId = typeof data.id === 'string' && data.id.trim() ? data.id : docSnap.id;
+            remoteCustomers.push({ ...data, id: recordId, _docId: docSnap.id });
           });
+
+          const customerTombstones = LocalStorageDB.getDeletedTombstones('customers');
+          const remoteCustomerDocByKey = new Map<string, string>();
+          remoteCustomers.forEach((r) => {
+            if (r?.id) remoteCustomerDocByKey.set(r.id, r._docId || sanitizeFirestoreDocId(r.id));
+            if (r?._docId) remoteCustomerDocByKey.set(r._docId, r._docId);
+          });
+          const customersToDeleteRemote: string[] = [];
+          const customersAlreadyGone: string[] = [];
+          customerTombstones.forEach((id) => {
+            const sanitized = sanitizeFirestoreDocId(id);
+            if (remoteCustomerDocByKey.has(id) || remoteCustomerDocByKey.has(sanitized)) {
+              customersToDeleteRemote.push(id);
+            } else {
+              customersAlreadyGone.push(id);
+            }
+          });
+          if (customersAlreadyGone.length > 0) {
+            LocalStorageDB.removeDeletedTombstones('customers', customersAlreadyGone);
+          }
 
           const mergedCustomersMap = new Map<string, any>();
           const customersToUploadMap = new Map<string, any>();
 
           remoteCustomers.forEach((rawRemoteCust) => {
             if (!rawRemoteCust?.id) return;
-            const { record, changed } = sanitizeCustomerNameRecord(rawRemoteCust);
+            const { _docId, ...cleanCust } = rawRemoteCust;
+            if (customerTombstones.has(cleanCust.id) || (_docId && customerTombstones.has(_docId))) return;
+            const { record, changed } = sanitizeCustomerNameRecord(cleanCust);
             mergedCustomersMap.set(record.id, record);
             if (changed) {
               customersToUploadMap.set(record.id, record);
@@ -1209,7 +1363,7 @@ export const dbService = {
           });
 
           for (const rawLocalCust of localCustomers) {
-            if (!rawLocalCust || !rawLocalCust.id) continue;
+            if (!rawLocalCust || !rawLocalCust.id || customerTombstones.has(rawLocalCust.id)) continue;
             const { record: localCust } = sanitizeCustomerNameRecord(rawLocalCust);
             const remoteCust = mergedCustomersMap.get(localCust.id);
             if (!remoteCust) {
@@ -1237,6 +1391,20 @@ export const dbService = {
             }
           }
           const customersToUpload = Array.from(customersToUploadMap.values());
+
+          if (customersToDeleteRemote.length > 0) {
+            try {
+              for (let i = 0; i < customersToDeleteRemote.length; i += 400) {
+                const chunk = customersToDeleteRemote.slice(i, i + 400);
+                const batch = writeBatch(db);
+                chunk.forEach((id) => batch.delete(getUserCustomerDoc(id)));
+                await batch.commit();
+              }
+              LocalStorageDB.removeDeletedTombstones('customers', customersToDeleteRemote);
+            } catch (e) {
+              console.warn("Notice: Deferred remote customer deletions will retry on next sync:", e);
+            }
+          }
 
           if (customersToUpload.length > 0) {
             try {
@@ -1274,20 +1442,44 @@ export const dbService = {
 
       const remoteLogs: any[] = [];
       querySnapshotLogs.forEach((docSnap) => {
-        remoteLogs.push({ id: docSnap.id, ...docSnap.data() });
+        const data = docSnap.data() || {};
+        const recordId = typeof data.id === 'string' && data.id.trim() ? data.id : docSnap.id;
+        remoteLogs.push({ ...data, id: recordId, _docId: docSnap.id });
       });
+
+      const logTombstones = LocalStorageDB.getDeletedTombstones('notification_logs');
+      const remoteLogDocByKey = new Map<string, string>();
+      remoteLogs.forEach((r) => {
+        if (r?.id) remoteLogDocByKey.set(r.id, r._docId || sanitizeFirestoreDocId(r.id));
+        if (r?._docId) remoteLogDocByKey.set(r._docId, r._docId);
+      });
+      const logsToDeleteRemote: string[] = [];
+      const logsAlreadyGone: string[] = [];
+      logTombstones.forEach((id) => {
+        const sanitized = sanitizeFirestoreDocId(id);
+        if (remoteLogDocByKey.has(id) || remoteLogDocByKey.has(sanitized)) {
+          logsToDeleteRemote.push(id);
+        } else {
+          logsAlreadyGone.push(id);
+        }
+      });
+      if (logsAlreadyGone.length > 0) {
+        LocalStorageDB.removeDeletedTombstones('notification_logs', logsAlreadyGone);
+      }
 
       const mergedLogsMap = new Map<string, any>();
       const logsToUploadMap = new Map<string, any>();
       remoteLogs.forEach((rawLog) => {
         if (!rawLog?.id) return;
-        const { record, changed } = sanitizeLogNameRecord(rawLog);
+        const { _docId, ...cleanLog } = rawLog;
+        if (logTombstones.has(cleanLog.id) || (_docId && logTombstones.has(_docId))) return;
+        const { record, changed } = sanitizeLogNameRecord(cleanLog);
         mergedLogsMap.set(record.id, record);
         if (changed) logsToUploadMap.set(record.id, record);
       });
 
       for (const rawLocalLog of localLogs) {
-        if (!rawLocalLog || !rawLocalLog.id) continue;
+        if (!rawLocalLog || !rawLocalLog.id || logTombstones.has(rawLocalLog.id)) continue;
         const { record: localLog } = sanitizeLogNameRecord(rawLocalLog);
         const remoteLog = mergedLogsMap.get(localLog.id);
         if (!remoteLog) {
@@ -1296,6 +1488,20 @@ export const dbService = {
         }
       }
       const logsToUpload = Array.from(logsToUploadMap.values());
+
+      if (logsToDeleteRemote.length > 0) {
+        try {
+          for (let i = 0; i < logsToDeleteRemote.length; i += 400) {
+            const chunk = logsToDeleteRemote.slice(i, i + 400);
+            const batch = writeBatch(db);
+            chunk.forEach((id) => batch.delete(getUserLogDoc(id)));
+            await batch.commit();
+          }
+          LocalStorageDB.removeDeletedTombstones('notification_logs', logsToDeleteRemote);
+        } catch (e) {
+          console.warn("Notice: Deferred remote log deletions will retry on next sync:", e);
+        }
+      }
 
       if (logsToUpload.length > 0) {
         try {

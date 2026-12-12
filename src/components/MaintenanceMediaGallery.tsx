@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { openWhatsAppDirectly } from '../lib/notifications';
 import { triggerAnchorDownloadSync } from '../utils/fileSaver';
+import { requestAppConfirm } from '../utils/appFeedback';
 
 interface MaintenanceMediaGalleryProps {
   photos?: MaintenancePhoto[];
@@ -232,8 +233,14 @@ export const MaintenanceMediaGallery: React.FC<MaintenanceMediaGalleryProps> = (
                 {onDeletePhoto && canEdit && (
                   <button
                     type="button"
-                    onClick={() => {
-                      if (window.confirm('هل أنت متأكد من حذف هذه الصورة التوثيقية؟')) {
+                    onClick={async () => {
+                      const confirmed = await requestAppConfirm({
+                        title: 'حذف الصورة التوثيقية',
+                        message: 'هل أنت متأكد من حذف هذه الصورة التوثيقية؟',
+                        confirmText: 'حذف الصورة',
+                        dangerous: true,
+                      });
+                      if (confirmed) {
                         onDeletePhoto(selectedPhoto.id);
                         setSelectedPhoto(null);
                       }

@@ -15,6 +15,8 @@ import {
 } from './lib/firebase';
 import { DEFAULT_TEMPLATES, formatNotification, getWhatsAppLink, openWhatsAppDirectly, openSmsDirectly, buildStatusHistorySnapshot } from './lib/notifications';
 import { initializeLocalDatabase } from './lib/seed';
+import { AppFeedbackHost } from './components/AppFeedbackHost';
+import { showAppToast, requestAppConfirm } from './utils/appFeedback';
 
 // Eager default landing view for instant first paint
 import DashboardView from './components/DashboardView';
@@ -39,6 +41,9 @@ const CustomerProfileModal = lazy(() =>
   import('./components/CustomerProfileModal').then((m) => ({ default: m.CustomerProfileModal }))
 );
 const DeliverDeviceModal = lazy(() => import('./components/DeliverDeviceModal'));
+const CustomerTrackingView = lazy(() =>
+  import('./components/CustomerTrackingView').then((m) => ({ default: m.CustomerTrackingView }))
+);
 
 type AppTab = 'dashboard' | 'orders' | 'completed' | 'notifications' | 'contacts' | 'logs';
 
@@ -153,6 +158,12 @@ export default function App() {
   const isExplicitAuthRef = React.useRef<boolean>(false);
   const [deliveryOrder, setDeliveryOrder] = useState<MaintenanceOrder | null>(null);
   const [selectedCustomerProfile, setSelectedCustomerProfile] = useState<{ name: string; phone?: string; customer?: CustomerProfile } | null>(null);
+  const [publicTrackOrderId, setPublicTrackOrderId] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    const sp = new URLSearchParams(window.location.search);
+    if (sp.get('customer')) return '';
+    return (sp.get('track') || sp.get('tracking') || sp.get('id') || '').trim().toUpperCase();
+  });
   const [isOnline, setIsOnline] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [lastSyncTime, setLastSyncTime] = useState<Date | null>(null);
@@ -270,7 +281,7 @@ export default function App() {
       }
     } catch (e) {
       console.warn("Registration camera error:", e);
-      alert("تعذر الوصول إلى الكاميرا. يرجى التأكد من تفعيل إذن الكاميرا في المتصفح.");
+      showAppToast("تعذر الوصول إلى الكاميرا. يرجى التأكد من تفعيل إذن الكاميرا في المتصفح.", 'error');
       setIsRegCameraOpen(false);
     }
   };
@@ -357,9 +368,9 @@ export default function App() {
       const res = await requestMicrophonePermission();
       setMicPermissionState(res.state);
       if (res.granted) {
-        alert("✅ تم تفعيل صلاحية المايكروفون بنجاح! يمكنك الآن استخدام الإدخال الصوتي بالكامل في التطبيق.");
+        showAppToast("✅ تم تفعيل صلاحية المايكروفون بنجاح! يمكنك الآن استخدام الإدخال الصوتي بالكامل في التطبيق.", 'success');
       } else if (res.error) {
-        alert(res.error);
+        showAppToast(res.error, 'error');
       }
     } finally {
       setIsActivatingMic(false);
@@ -392,6 +403,26 @@ export default function App() {
           sessionStorage.setItem('appCurrentUser', JSON.stringify(appUser));
           setCurrentUser(appUser);
           setIsAuthenticated(true);
+        } else {
+          try {
+            const storedJson = localStorage.getItem('appCurrentUser') || sessionStorage.getItem('appCurrentUser');
+            const storedUser = storedJson ? JSON.parse(storedJson) : null;
+            const uid = String(storedUser?.id || '');
+            const isLocalFallback = Boolean(
+              storedUser && (uid.startsWith('usr_') || uid.startsWith('user-') || /^u[1-3]$/.test(uid))
+            );
+            if (storedUser && !isLocalFallback && !isExplicitAuthRef.current) {
+              localStorage.removeItem('isAppAuthenticated');
+              localStorage.removeItem('appCurrentUser');
+              sessionStorage.removeItem('isAppAuthenticated');
+              sessionStorage.removeItem('appCurrentUser');
+              setCurrentUser(null);
+              setIsAuthenticated(false);
+              setOrders([]);
+              setCustomers([]);
+              setNotificationLogs([]);
+            }
+          } catch (_) {}
         }
       });
       return () => unsub();
@@ -612,7 +643,7 @@ export default function App() {
     return reconciled;
   };
 
-  const openCustomerProfile = (name: string, phone?: string, explicitCustomer?: CustomerProfile) => {
+  const openCustomerProfile = useCallback((name: string, phone?: string, explicitCustomer?: CustomerProfile) => {
     const cleanName = repairGarbledContactName(name) || name;
     const matched =
       explicitCustomer ||
@@ -625,7 +656,32 @@ export default function App() {
       phone: phone || matched?.phone,
       customer: matched,
     });
-  };
+  }, [customers]);
+
+  const handleOpenScanner = useCallback(() => setIsScannerOpen(true), []);
+  const handleClearDashboardSearch = useCallback(() => setDashboardSearchTerm(''), []);
+  const handleClearContactsSearch = useCallback(() => setContactsSearchTerm(''), []);
+  const handleClearOrdersSearch = useCallback(() => setOrdersSearchTerm(''), []);
+  const handleClearOrdersStatusFilter = useCallback(() => setOrdersStatusFilter(''), []);
+  const handleClearOpenAddOrderModal = useCallback(() => setOpenAddOrderModal(false), []);
+  const handleClearPrefillCustomer = useCallback(() => setPrefillCustomerForAdd(null), []);
+  const handleNavigateToOrders = useCallback(
+    (tab: 'orders' | 'completed' = 'orders', status = 'all', searchTerm = '') => {
+      navigateToTab(tab);
+      setOrdersStatusFilter(status);
+      if (searchTerm) {
+        setOrdersSearchTerm(searchTerm);
+      }
+    },
+    [navigateToTab]
+  );
+  const handleDashboardAddOrderClick = useCallback(() => {
+    setPrefillCustomerForAdd(null);
+    setOrdersSearchTerm('');
+    setOrdersStatusFilter('all');
+    setOpenAddOrderModal(true);
+    navigateToTab('orders');
+  }, [navigateToTab]);
 
   const handleManualSync = async () => {
     if (isSyncing) return;
@@ -638,7 +694,7 @@ export default function App() {
       setLastSyncTime(new Date());
     } catch (err) {
       console.warn("Manual sync failed:", err);
-      alert("فشلت عملية المزامنة. تأكد من اتصال الإنترنت.");
+      showAppToast("فشلت عملية المزامنة. تأكد من اتصال الإنترنت.", 'error');
     } finally {
       setIsSyncing(false);
     }
@@ -923,7 +979,8 @@ export default function App() {
   };
 
   const handleForceSync = async () => {
-    setLoading(true);
+    if (isSyncing) return;
+    setIsSyncing(true);
     try {
       // 1. Force upload of current local settings to cloud first (so local modifications are exported)
       await dbService.saveAppSettingsBackup();
@@ -931,14 +988,14 @@ export default function App() {
       // 2. Sync orders, customers, and logs bidirectionally
       const synced = await dbService.syncData();
       await applyReconciliationAndPersist(synced.customers || [], synced.orders || []);
-      setNotificationLogs(synced.logs); setLastSyncTime(new Date()); setIsSyncing(false);
+      setNotificationLogs(synced.logs); setLastSyncTime(new Date());
       
-      alert('✨ تم تصدير السجلات المحلية وتطبيق التعديلات والمزامنة بنجاح!');
+      showAppToast('✨ تم تصدير السجلات المحلية وتطبيق التعديلات والمزامنة بنجاح!', 'success');
     } catch (err) {
       console.warn("Force sync notice:", err);
-      alert('⚠️ واجهنا مشكلة أثناء المزامنة مع السحابة، تم الحفظ محلياً مؤقتاً.');
+      showAppToast('⚠️ واجهنا مشكلة أثناء المزامنة مع السحابة، تم الحفظ محلياً مؤقتاً.', 'error');
     } finally {
-      setLoading(false);
+      setIsSyncing(false);
     }
   };
 
@@ -1127,6 +1184,21 @@ export default function App() {
     }
   };
 
+  const handleDeleteOrdersBatch = useCallback(async (orderIds: string[]) => {
+    if (!orderIds || orderIds.length === 0) return;
+    const idSet = new Set(orderIds);
+    const toDelete = orders.filter((o) => o && idSet.has(o.id));
+    if (toDelete.length === 0) return;
+    try {
+      await dbService.clearAllOrders(toDelete);
+      const freshOrders = await dbService.getOrders();
+      setOrders(freshOrders);
+    } catch (err) {
+      console.error("Failed to batch delete orders:", err);
+      throw err;
+    }
+  }, [orders]);
+
   const handleClearNames = async (clearAll: boolean = false) => {
     try {
       if (clearAll) {
@@ -1138,7 +1210,7 @@ export default function App() {
           await dbService.clearAllCustomers(customers);
           setCustomers([]);
         }
-        alert('تم مسح كافة جهات الاتصال وباركودات الزبائن وطلبات الصيانة بالكامل بنجاح.');
+        showAppToast('تم مسح كافة جهات الاتصال وباركودات الزبائن وطلبات الصيانة بالكامل بنجاح.', 'success');
       } else {
         const namesToDelete = orders.filter(isContactOrder);
         const realOrders = orders.filter((o) => o && !isContactOrder(o));
@@ -1184,23 +1256,25 @@ export default function App() {
           const delCustIds = new Set(customersToDelete.map((c) => c.id));
           setCustomers((prev) => prev.filter((c) => !delCustIds.has(c.id)));
         }
+        showAppToast('تم مسح جهات الاتصال المستوردة بنجاح.', 'success');
       }
     } catch (err) {
       console.error("Failed to clear names:", err);
-      alert('حدث خطأ أثناء مسح الأسماء.');
+      showAppToast('حدث خطأ أثناء مسح الأسماء.', 'error');
     }
   };
 
   const handleClearAllOrders = async () => {
     try {
-      if (orders.length > 0) {
-        await dbService.clearAllOrders(orders);
-        setOrders([]);
+      const ordersToDelete = orders.filter((o) => o && !isContactOrder(o));
+      if (ordersToDelete.length > 0) {
+        await dbService.clearAllOrders(ordersToDelete);
+        setOrders((prev) => prev.filter((o) => o && isContactOrder(o)));
       }
-      alert('تم مسح كافة البيانات (سجلات الصيانة والعملاء) بنجاح.');
+      showAppToast('تم مسح سجلات طلبات الصيانة بنجاح.', 'success');
     } catch (err) {
       console.error("Failed to clear all orders:", err);
-      alert('حدث خطأ أثناء مسح البيانات.');
+      showAppToast('حدث خطأ أثناء مسح البيانات.', 'error');
     }
   };
 
@@ -1708,7 +1782,13 @@ export default function App() {
   };
 
   const handleDeleteCurrentAccount = async () => {
-    if (!window.confirm("تحذير أمان: هل أنت متأكد من رغبتك في حذف حسابك الحالي والبريد الإلكتروني من Firebase نهائياً؟\nسيتم مسح بيانات تسجيل الدخول بالكامل وتحرير هذا البريد.")) {
+    const confirmed = await requestAppConfirm({
+      title: 'حذف الحساب نهائياً',
+      message: 'تحذير أمان: هل أنت متأكد من رغبتك في حذف حسابك الحالي والبريد الإلكتروني من Firebase نهائياً؟\nسيتم مسح بيانات تسجيل الدخول بالكامل وتحرير هذا البريد.',
+      confirmText: 'حذف الحساب نهائياً',
+      dangerous: true,
+    });
+    if (!confirmed) {
       return;
     }
     try {
@@ -1722,10 +1802,10 @@ export default function App() {
       setOrders([]);
       setCustomers([]);
       setNotificationLogs([]);
-      alert("تم حذف حسابك والبريد الإلكتروني من Firebase بنجاح.");
+      showAppToast("تم حذف حسابك والبريد الإلكتروني من Firebase بنجاح.", 'success');
     } catch (err: any) {
       console.warn("Delete current account notice:", err?.code || err?.message);
-      alert("تعذر حذف الحساب: " + (err.message || 'حدث خطأ غير متوقع'));
+      showAppToast("تعذر حذف الحساب: " + (err.message || 'حدث خطأ غير متوقع'), 'error');
     }
   };
 
@@ -1740,6 +1820,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col antialiased text-gray-800" dir="rtl">
+      <AppFeedbackHost />
       
       {/* Top Navbar Header */}
       {isAuthenticated && (
@@ -1955,6 +2036,17 @@ export default function App() {
           </div>
         ) : (
           !isAuthenticated ? (
+            publicTrackOrderId ? (
+              <Suspense fallback={<TabLoadingFallback />}>
+                <CustomerTrackingView
+                  initialOrderId={publicTrackOrderId}
+                  scannedOrderId={scannedOrderId}
+                  onClearScan={() => setScannedOrderId(null)}
+                  onScanClick={handleOpenScanner}
+                  onBackToLogin={() => setPublicTrackOrderId('')}
+                />
+              </Suspense>
+            ) : (
               <div
                 key="login-panel"
                 className={`w-full mx-auto my-8 bg-white rounded-3xl border border-gray-100 overflow-hidden text-right shadow-2xl transition-all duration-200 ${
@@ -2318,6 +2410,7 @@ export default function App() {
                   </form>
                 </div>
               </div>
+            )
             ) : (
               <div>
                 {visitedTabs.has('dashboard') && (
@@ -2326,27 +2419,15 @@ export default function App() {
                       orders={orders}
                       notificationLogs={notificationLogs}
                       settingsVersion={settingsVersion}
-                      onNavigateToOrders={(tab = 'orders', status = 'all', searchTerm = '') => { 
-                        navigateToTab(tab); 
-                        setOrdersStatusFilter(status); 
-                        if (searchTerm) {
-                          setOrdersSearchTerm(searchTerm);
-                        }
-                      }}
+                      onNavigateToOrders={handleNavigateToOrders}
                       onSendWhatsAppReminder={handleSendWhatsAppReminder}
                       overdueOrders={overdueOrders}
-                      onScanClick={() => setIsScannerOpen(true)}
+                      onScanClick={handleOpenScanner}
                       initialSearchTerm={activeTab === 'dashboard' ? dashboardSearchTerm : ''}
-                      onClearInitialSearch={() => setDashboardSearchTerm('')}
-                      onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
+                      onClearInitialSearch={handleClearDashboardSearch}
+                      onViewCustomer={openCustomerProfile}
                       canAddOrder={currentUser?.permissions ? currentUser.permissions.add_orders : true}
-                      onAddOrderClick={() => {
-                        setPrefillCustomerForAdd(null);
-                        setOrdersSearchTerm('');
-                        setOrdersStatusFilter('all');
-                        setOpenAddOrderModal(true);
-                        navigateToTab('orders');
-                      }}
+                      onAddOrderClick={handleDashboardAddOrderClick}
                     />
                   </KeepAliveTab>
                 )}
@@ -2366,17 +2447,17 @@ export default function App() {
                         onClearAllOrders={handleClearAllOrders}
                         onTriggerDelivery={handleTriggerDelivery}
                         onLogNotification={handleLogNotification}
-                        onScanClick={() => setIsScannerOpen(true)}
+                        onScanClick={handleOpenScanner}
                         initialSearchTerm={activeTab === 'orders' ? ordersSearchTerm : ''}
-                        onClearInitialSearch={() => setOrdersSearchTerm('')}
+                        onClearInitialSearch={handleClearOrdersSearch}
                         initialStatusFilter={activeTab === 'orders' ? ordersStatusFilter : ''}
-                        onClearInitialStatusFilter={() => setOrdersStatusFilter('')}
+                        onClearInitialStatusFilter={handleClearOrdersStatusFilter}
                         currentUser={currentUser}
-                        onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
+                        onViewCustomer={openCustomerProfile}
                         initialOpenAddModal={activeTab === 'orders' ? openAddOrderModal : false}
-                        onClearInitialOpenAddModal={() => setOpenAddOrderModal(false)}
+                        onClearInitialOpenAddModal={handleClearOpenAddOrderModal}
                         initialPrefillCustomer={activeTab === 'orders' ? prefillCustomerForAdd : null}
-                        onClearInitialPrefillCustomer={() => setPrefillCustomerForAdd(null)}
+                        onClearInitialPrefillCustomer={handleClearPrefillCustomer}
                       />
                     </Suspense>
                   </KeepAliveTab>
@@ -2397,13 +2478,13 @@ export default function App() {
                         onClearAllOrders={handleClearAllOrders}
                         onTriggerDelivery={handleTriggerDelivery}
                         onLogNotification={handleLogNotification}
-                        onScanClick={() => setIsScannerOpen(true)}
+                        onScanClick={handleOpenScanner}
                         initialSearchTerm={activeTab === 'completed' ? ordersSearchTerm : ''}
-                        onClearInitialSearch={() => setOrdersSearchTerm('')}
+                        onClearInitialSearch={handleClearOrdersSearch}
                         initialStatusFilter={activeTab === 'completed' ? ordersStatusFilter : ''}
-                        onClearInitialStatusFilter={() => setOrdersStatusFilter('')}
+                        onClearInitialStatusFilter={handleClearOrdersStatusFilter}
                         currentUser={currentUser}
-                        onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
+                        onViewCustomer={openCustomerProfile}
                       />
                     </Suspense>
                   </KeepAliveTab>
@@ -2418,14 +2499,15 @@ export default function App() {
                         settingsVersion={settingsVersion}
                         onSaveOrder={handleSaveOrder}
                         onDeleteOrder={handleDeleteOrder}
+                        onDeleteOrdersBatch={handleDeleteOrdersBatch}
                         onSaveCustomer={handleSaveCustomer}
                         onDeleteCustomer={handleDeleteCustomer}
-                        onScanClick={() => setIsScannerOpen(true)}
+                        onScanClick={handleOpenScanner}
                         initialSearchTerm={activeTab === 'contacts' ? contactsSearchTerm : ''}
-                        onClearInitialSearch={() => setContactsSearchTerm('')}
+                        onClearInitialSearch={handleClearContactsSearch}
                         currentUser={currentUser}
                         onClearNames={handleClearNames}
-                        onViewCustomer={(name, phone, customer) => openCustomerProfile(name, phone, customer)}
+                        onViewCustomer={openCustomerProfile}
                       />
                     </Suspense>
                   </KeepAliveTab>
@@ -2436,7 +2518,7 @@ export default function App() {
                     <Suspense fallback={<TabLoadingFallback />}>
                       <LogsView 
                         notificationLogs={notificationLogs}
-                        onViewCustomer={(name, phone) => openCustomerProfile(name, phone)}
+                        onViewCustomer={openCustomerProfile}
                       />
                     </Suspense>
                   </KeepAliveTab>
@@ -2507,6 +2589,11 @@ export default function App() {
               if (!orderId) return;
 
               setScannedOrderId(orderId);
+
+              if (!isAuthenticated && publicTrackOrderId) {
+                setPublicTrackOrderId(orderId);
+                return;
+              }
 
               if (activeTab === 'dashboard') {
                 setDashboardSearchTerm(orderId);

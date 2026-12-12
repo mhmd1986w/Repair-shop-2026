@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Trash2, X, AlertTriangle, Check, Loader2 } from 'lucide-react';
+import { dbService } from '../lib/firebase';
 
 interface ClearDataModalProps {
   onClose: () => void;
@@ -41,12 +42,10 @@ export const ClearDataModal: React.FC<ClearDataModalProps> = ({
     setIsClearing(true);
     setNotice(null);
     try {
-      if (selOrders && onClearAllOrders) {
-        await onClearAllOrders();
-      }
-
       if (selContacts && onClearNames) {
         await onClearNames(selOrders);
+      } else if (selOrders && onClearAllOrders) {
+        await onClearAllOrders();
       }
 
       if (selLogs && onClearLogs) {
@@ -58,6 +57,7 @@ export const ClearDataModal: React.FC<ClearDataModalProps> = ({
           'centerName',
           'centerMobile',
           'notification_templates',
+          'db_templates',
           'isAppAuthenticated',
           'appCurrentUser',
           'appUsersList',
@@ -73,6 +73,7 @@ export const ClearDataModal: React.FC<ClearDataModalProps> = ({
             localStorage.removeItem(key);
           }
         }
+        await dbService.saveAppSettingsBackup();
       }
 
       // Fallback cleanup in case props were missing
